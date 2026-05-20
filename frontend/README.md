@@ -1,16 +1,45 @@
-# React + Vite
+# Frontend for Personal AI Assistant
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+This folder contains the React + Vite frontend for the Personal AI Assistant.
+It provides a modern chat interface for asking questions in both RAG mode and LLM mode.
 
-Currently, two official plugins are available:
+## What is included
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) (or [oxc](https://oxc.rs) when used in [rolldown-vite](https://vite.dev/guide/rolldown)) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+- `src/App.jsx` — main chat UI, handles user input and displays assistant responses
+- `src/main.jsx` — app entrypoint that mounts React into the page
+- `src/App.css` — custom styling for the app with a modern, glassmorphism-inspired design
+- `index.html` — Vite app shell
+- `package.json` — frontend dependencies and scripts
 
-## React Compiler
+## Development
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+Install dependencies and start the frontend development server:
 
-## Expanding the ESLint configuration
+```powershell
+cd frontend
+npm install
+npm run dev
+```
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+Then open the local URL shown by Vite, usually:
+
+- `http://localhost:5173`
+
+## Build
+
+To create a production build:
+
+```powershell
+cd frontend
+npm run build
+```
+
+This generates a `dist/` folder with the optimized frontend assets.
+
+## Notes
+
+- The frontend talks to the backend at `http://localhost:8000` by default.
+- The chat UI supports two modes:
+  - `RAG` mode: searches your documents and answers using relevant context
+  - `LLM` mode: answers directly from the model without retrieval
+- Keep the backend running while using the frontend so responses appear correctly.
