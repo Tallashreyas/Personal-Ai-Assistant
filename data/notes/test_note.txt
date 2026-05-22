@@ -1,4 +1,0 @@
-This is a test note for my personal AI knowledge assistant project.
-I want to check whether the ingestion pipeline correctly reads this file,
-splits it into chunks, and saves it into index_raw.json.
-System design is an important topic and I will add more detailed notes later.
