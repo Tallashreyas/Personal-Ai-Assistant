@@ -1,8 +1,77 @@
-from typing import Dict, Any
+from typing import Dict, Any, List, Tuple
 from pathlib import Path
-from store import query_documents
+from store import query_documents, collection
 from local_llm import answer_with_ollama
 import re
+import json
+
+def hybrid_search(query: str, top_k: int) -> Dict[str, Any]:
+    """
+    Hybrid search combining:
+    1. Semantic search (ChromaDB)
+    2. BM25-style keyword matching
+    
+    Returns merged results, ranked by a combination of both signals.
+    """
+    # Step 1: Get semantic results
+    semantic_results = query_documents(query, top_k)
+    semantic_docs = semantic_results.get("documents", [[]])[0]
+    semantic_metas = semantic_results.get("metadatas", [[]])[0]
+    
+    # Step 2: Get all documents for keyword-based search
+    all_docs = collection.get()
+    all_ids = all_docs['ids']
+    all_documents = all_docs['documents']
+    all_metadatas = all_docs['metadatas']
+    
+    # Step 3: Score all documents using BM25-like keyword matching
+    query_terms = set(re.findall(r'\w+', query.lower()))
+    # Remove common stop words
+    stop_words = {"what", "are", "my", "the", "a", "an", "is", "about", "in", "of", "for", "to", 
+                  "you", "i", "me", "we", "notes", "note", "please", "provide", "information"}
+    query_terms = query_terms - stop_words
+    
+    keyword_scores = {}
+    for doc_id, doc_text in zip(all_ids, all_documents):
+        doc_lower = doc_text.lower()
+        score = 0
+        for term in query_terms:
+            # Count occurrences with boost for whole words
+            if f" {term} " in f" {doc_lower} ":
+                score += 10  # Exact word match
+            elif term in doc_lower:
+                score += 3   # Substring match
+        keyword_scores[doc_id] = score
+    
+    # Step 4: Merge results - prioritize semantic + keyword combo
+    merged = {}
+    for i, (doc_id, doc, meta) in enumerate(zip(semantic_results.get("ids", [[]]), semantic_docs, semantic_metas)):
+        if i < len(semantic_docs):
+            semantic_rank = i
+            keyword_score = keyword_scores.get(doc_id, 0)
+            # Combined score: favor keyword matches but also consider semantic ranking
+            combined_score = (top_k - semantic_rank) * 10 + keyword_score
+            merged[doc_id] = (doc, meta, combined_score)
+    
+    # Add keyword-only results that weren't in semantic top-k
+    for doc_id, keyword_score in keyword_scores.items():
+        if keyword_score > 0 and doc_id not in merged:
+            # Find the document
+            idx = all_ids.index(doc_id)
+            merged[doc_id] = (all_documents[idx], all_metadatas[idx], keyword_score)
+    
+    # Sort by combined score descending
+    sorted_results = sorted(merged.values(), key=lambda x: x[2], reverse=True)
+    
+    # Return top-k results
+    if sorted_results:
+        result_docs, result_metas, _ = zip(*sorted_results[:top_k])
+        return {
+            "documents": [list(result_docs)],
+            "metadatas": [list(result_metas)]
+        }
+    
+    return {"documents": [[]], "metadatas": [[]]}
 
 def answer_rag_question(query: str, top_k: int = 5, mode: str = "rag") -> Dict[str, Any]:
     """
@@ -16,12 +85,17 @@ def answer_rag_question(query: str, top_k: int = 5, mode: str = "rag") -> Dict[s
         general_prompt = f"""Answer fully and helpfully in multiple paragraphs, similar in depth to ChatGPT.
 Be clear, organized, and cover the key points the question implies.
 Question: {query}"""
-        general_answer = answer_with_ollama(general_prompt).strip()
+        try:
+            general_answer = answer_with_ollama(general_prompt).strip()
+        except Exception as e:
+            # Surface LLM errors to the API layer
+            raise RuntimeError(f"LLM error: {e}")
         if not general_answer:
             general_answer = "No answer available."
         return {"answer": general_answer, "context": "", "sources": []}
 
-    results = query_documents(query, top_k)
+    # Hybrid search: combine semantic + keyword matching
+    results = hybrid_search(query, top_k * 2)  # Get 2x more for better reranking
     docs = results.get("documents", [[]])[0]
     metas = results.get("metadatas", [[]])[0]
 
@@ -71,23 +145,42 @@ Question: {query}"""
 
     docs, metas = filter_by_source(docs, metas, preferred_source)
 
-    # Rerank retrieved chunks to favor filename/metadata hits (e.g., "lecture 7")
-    def rerank_by_metadata(docs, metas):
+    # Rerank retrieved chunks by keyword matches in content + metadata
+    def rerank_by_content_and_metadata(docs, metas, orig_query_lower):
         scored = []
+        doc_lower_texts = [d.lower() for d in docs]
+        
         for idx, (doc, meta) in enumerate(zip(docs, metas)):
             path = str(meta.get("source_path", "")).lower()
             filename = Path(path).name.lower()
+            doc_text = doc_lower_texts[idx]
             score = 0
+            
+            # Boost score for keyword matches in document text
             for term in query_terms:
-                if term and (term in path or term in filename):
-                    score += 2
+                if term:
+                    # Exact word match in text (higher boost)
+                    if f" {term} " in f" {doc_text} ":
+                        score += 3
+                    # Substring match in text
+                    elif term in doc_text:
+                        score += 1
+                    # Match in filename/path
+                    if term in path or term in filename:
+                        score += 2
+            
+            # Boost for specific source types if mentioned in query (check original query)
             if any(t in {"lecture", "chapter", "slides"} for t in query_terms) and meta.get("source_type") == "pdf":
                 score += 2
+            if ("note" in orig_query_lower or "notes" in orig_query_lower) and meta.get("source_type") == "note":
+                score += 5  # Strong boost for note type when asking about notes
+            
             scored.append((score, idx, doc, meta))
+        
         scored.sort(key=lambda x: (-x[0], x[1]))
         return [s[2] for s in scored], [s[3] for s in scored]
 
-    docs, metas = rerank_by_metadata(docs, metas)
+    docs, metas = rerank_by_content_and_metadata(docs, metas, q_lower)
     joined = "\n---\n".join(docs)
     context = joined[:max_chars]
 
@@ -126,7 +219,12 @@ Answer:"""
             return joined[:200] + ("..." if len(joined) > 200 else "")
         return "No context found"
 
-    answer = answer_with_ollama(prompt)
+    try:
+        print(f"RAG: calling model with {len(docs)} docs; context length={len(context)}")
+        answer = answer_with_ollama(prompt)
+    except Exception as e:
+        # If the model fails, raise to be handled by API layer
+        raise RuntimeError(f"LLM error during RAG answer: {e}")
 
     # If model returned nothing, fall back immediately with extracted sentence
     if not answer.strip():

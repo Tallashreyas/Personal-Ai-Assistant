@@ -15,6 +15,9 @@ class Settings:
         # Vector DB defaults
         self.vector_db = "chroma"
         self.chroma_store = project_root / "chroma_store"
+        # Ollama/local LLM settings
+        self.ollama_api_url = os.getenv("OLLAMA_API_URL", "http://localhost:11434/api/generate")
+        self.ollama_model = os.getenv("OLLAMA_MODEL", "gemma:2b")
 
 # Singleton settings object we actually use
 settings = Settings()
