@@ -18,6 +18,7 @@ class Settings:
         # Ollama/local LLM settings
         self.ollama_api_url = os.getenv("OLLAMA_API_URL", "http://localhost:11434/api/generate")
         self.ollama_model = os.getenv("OLLAMA_MODEL", "gemma:2b")
+        self.embedding_model = os.getenv("EMBEDDING_MODEL", "all-mpnet-base-v2")
 
 # Singleton settings object we actually use
 settings = Settings()

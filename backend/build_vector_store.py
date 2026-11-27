@@ -4,8 +4,7 @@ from typing import Any, Dict, List
 
 from config import settings
 from embeddings import embed_texts
-from store import add_documents
-from store import query_documents
+from store import get_collection
 
 
 
@@ -48,7 +47,7 @@ def main() -> None:
     embeddings = embed_texts(texts)
     print(f"Got {len(embeddings)} embeddings.")
 
-    add_documents(ids=ids, texts=texts, embeddings=embeddings, metadatas=metadatas)
+    get_collection().add(ids=ids, documents=texts, embeddings=embeddings, metadatas=metadatas)
 
     print(f"Stored {len(texts)} chunks in ChromaDB at {settings.chroma_store}")
 

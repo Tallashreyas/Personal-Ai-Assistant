@@ -1,6 +1,6 @@
 from typing import Dict, Any, List, Tuple
 from pathlib import Path
-from store import query_documents, collection
+import store
 from local_llm import answer_with_ollama
 import re
 import json
@@ -14,12 +14,12 @@ def hybrid_search(query: str, top_k: int) -> Dict[str, Any]:
     Returns merged results, ranked by a combination of both signals.
     """
     # Step 1: Get semantic results
-    semantic_results = query_documents(query, top_k)
+    semantic_results = store.query_documents(query, top_k)
     semantic_docs = semantic_results.get("documents", [[]])[0]
     semantic_metas = semantic_results.get("metadatas", [[]])[0]
     
     # Step 2: Get all documents for keyword-based search
-    all_docs = collection.get()
+    all_docs = store.get_collection().get()
     all_ids = all_docs['ids']
     all_documents = all_docs['documents']
     all_metadatas = all_docs['metadatas']
