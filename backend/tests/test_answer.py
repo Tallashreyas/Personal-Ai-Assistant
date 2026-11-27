@@ -74,4 +74,94 @@ def test_llm_mode_keeps_default_temperature(fake_llm):
 
 
 def test_tokenizer_strips_punctuation_stop_words_and_short_terms():
-    assert rag.tokenize("Explain backpropagation? What's my note's a/b test?") == ["explain", "backpropagation", "test"]
+    assert rag.tokenize("Explain backpropagation? What's my note's a/b test?") == ["backpropagation", "test"]
+
+
+# --- P1-1: context budget; sources are exactly the chunks the model saw ---
+
+def _chunk(i, n_chars=1000, source="pdfs/lecture.pdf"):
+    return (f"data/{source}_chunk_{i}",
+            (f"chunk{i} gradient " + "x" * n_chars, {"source_path": source, "source_type": "pdf", "chunk_index": i}))
+
+
+def test_context_is_whole_chunks_within_budget_and_sources_match(fake_store, fake_llm, monkeypatch):
+    docs = dict(_chunk(i) for i in range(5))
+    fake_store(docs, ranking=[(doc_id, 0.2 + i / 100) for i, doc_id in enumerate(docs)])
+    calls = fake_llm("answer")
+    monkeypatch.setattr(rag.settings, "rag_context_chars", 2500)
+
+    result = rag.answer_rag_question("gradient", top_k=5)
+
+    assert len(result["context"]) <= 2500
+    included = [i for i in range(5) if f"chunk{i} gradient" in result["context"]]
+    assert included == [0, 1]  # whole chunks only, in rank order
+    assert result["context"].count("x" * 1000) == 2  # not cut mid-chunk
+    assert [s["chunk_index"] for s in result["sources"]] == included
+    assert "[1] lecture.pdf (chunk 0)" in result["context"]
+    assert result["context"] in calls[0]["prompt"]
+    assert result["used_documents"] is True
+
+
+def test_first_chunk_is_included_even_if_over_budget(fake_store, fake_llm, monkeypatch):
+    fake_store(dict([_chunk(0, n_chars=3000)]))
+    fake_llm("answer")
+    monkeypatch.setattr(rag.settings, "rag_context_chars", 500)
+
+    result = rag.answer_rag_question("gradient")
+
+    assert [s["chunk_index"] for s in result["sources"]] == [0]
+
+
+# --- P1-2: relevance gate and the empty-collection fallback ---
+
+def test_irrelevant_chunks_fall_back_to_general_mode(fake_store, fake_llm):
+    fake_store(DOCS, ranking=[(NOTE, 0.89), (PDF, 0.93)])
+    calls = fake_llm("Hello! How can I help?")
+
+    result = rag.answer_rag_question("hi")
+
+    assert result == {"answer": "Hello! How can I help?", "context": "", "sources": [], "used_documents": False}
+    assert "Load balancers" not in calls[0]["prompt"] and "Backpropagation" not in calls[0]["prompt"]
+
+
+def test_distant_chunk_with_keyword_hit_is_still_used(fake_store, fake_llm):
+    fake_store(DOCS, ranking=[(PDF, 0.85), (NOTE, 0.92)])
+    fake_llm("answer")
+
+    result = rag.answer_rag_question("What are my notes about system design?")
+
+    assert result["used_documents"] is True
+    assert [s["source_path"] for s in result["sources"]] == ["notes/system.txt"]  # the PDF is dropped
+
+
+def test_empty_collection_answers_from_general_knowledge(fake_store, fake_llm):
+    fake_store({})
+    fake_llm("general")
+
+    result = rag.answer_rag_question("What is caching?")
+
+    assert result["used_documents"] is False and result["sources"] == []
+
+
+# --- P1-3: reranking noise ---
+
+def _row(source_path, text="unrelated text", source_type="pdf"):
+    return {"document": text, "metadata": {"source_path": source_path, "source_type": source_type},
+            "distance": 0.5, "keyword_hits": 0}
+
+
+def test_rerank_matches_file_name_not_folders():
+    in_folder = _row(r"C:\Users\me\personal-ai-assistant\data\pdfs\calculus.pdf")
+    in_name = _row("notes/assistant_setup.txt", source_type="note")
+
+    ranked = rag._rerank([in_folder, in_name], "assistant")
+
+    assert ranked[0] is in_name
+
+
+def test_source_hints_use_word_boundaries():
+    rows = [_row("pdfs/a.pdf"), _row("notes/b.txt", source_type="note")]
+
+    assert rag._filter_by_source(rows, "how do we denote a footnote?") == rows
+    assert rag._filter_by_source(rows, "what do my notes say?") == [rows[1]]
+    assert rag._filter_by_source(rows, "summarize the slides") == [rows[0]]

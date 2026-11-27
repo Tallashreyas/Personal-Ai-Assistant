@@ -5,6 +5,15 @@ import pytest
 
 import rag
 import store
+from config import settings
+
+
+@pytest.fixture(autouse=True)
+def default_settings(monkeypatch):
+    """Pin tunables so a local .env can't change test results."""
+    monkeypatch.setattr(settings, "rag_max_distance", 0.7)
+    monkeypatch.setattr(settings, "rag_context_chars", 4000)
+    monkeypatch.setattr(settings, "embedding_model", "all-mpnet-base-v2")
 
 
 class FakeCollection:
