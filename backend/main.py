@@ -1,56 +1,72 @@
-from fastapi import FastAPI, HTTPException
+import logging
+from contextlib import asynccontextmanager
+from typing import Annotated, Literal
+
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from rag import answer_rag_question
+from pydantic import BaseModel, Field, StringConstraints
 
-app = FastAPI(title="Personal AI Assistant", version="0.4.1")
+import store
+from config import settings
+from embeddings import get_model
+from rag import answer_rag_question, hybrid_search
 
-# Add CORS middleware to allow frontend requests
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Load the embedding model and open Chroma now: no slow first request, config errors surface at startup.
+    get_model()
+    collection = store.get_collection()
+    logger.info("Ready: %d chunks indexed; LLM %s at %s", collection.count(), settings.ollama_model, settings.ollama_api_url)
+    yield
+
+
+app = FastAPI(title="Personal AI Assistant", version="0.5.0", lifespan=lifespan)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://localhost:5174",
-        "http://127.0.0.1:5173",
-        "http://127.0.0.1:5174",
-        "http://localhost:3000",
-    ],
+    allow_origins=settings.cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+
 class ChatRequest(BaseModel):
-    query: str        # ✅ keep this name exactly
-    top_k: int = 8    # Retrieve more docs to enable better reranking/filtering
-    mode: str = "rag" # "rag" or "llm"
+    query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+    top_k: int = Field(default=8, ge=1, le=20)
+    mode: Literal["rag", "llm"] = "rag"
+
 
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
 
+
 @app.post("/chat")
 def chat(body: ChatRequest):
     try:
         res = answer_rag_question(body.query, body.top_k, body.mode)
-        return {
-            "answer": res["answer"],
-            "context": res["context"],
-            "sources": res["sources"]
-        }
     except Exception as e:
-        # Log and return structured error so frontend can show details instead of generic "Network Error"
-        print("Error in /chat:", e)
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("/chat failed")
+        raise HTTPException(status_code=500, detail=str(e)) from e
+    return {
+        "answer": res["answer"],
+        "context": res["context"],
+        "sources": res["sources"],
+        "used_documents": res["used_documents"],
+    }
 
 
-@app.get("/debug/retrieve")
-def debug_retrieve(q: str, top_k: int = 5):
-    """Return retrieval results for a query (debug endpoint)."""
-    try:
-        from rag import hybrid_search
-        results = hybrid_search(q, top_k)
-        return results
-    except Exception as e:
-        print("Error in /debug/retrieve:", e)
-        raise HTTPException(status_code=500, detail=str(e))
+if settings.enable_debug_endpoints:
+    # Returns raw chunks of your documents: keep ENABLE_DEBUG_ENDPOINTS off unless debugging locally.
+    @app.get("/debug/retrieve")
+    def debug_retrieve(q: str, top_k: int = Query(5, ge=1, le=20)):
+        try:
+            return hybrid_search(q, top_k)
+        except Exception as e:
+            logger.exception("/debug/retrieve failed")
+            raise HTTPException(status_code=500, detail=str(e)) from e
