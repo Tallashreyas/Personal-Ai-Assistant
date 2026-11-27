@@ -108,7 +108,8 @@ RAG_PROMPT = """You answer questions about the user's own notes and documents.
 
 Rules:
 - Answer only from the excerpts below.
-- If the excerpts do not contain the answer, say plainly that your notes don't cover it.
+- If the excerpts mention the topic only briefly, report exactly what they say about it.
+- If they contain nothing relevant, say plainly that your notes don't cover it.
 - Do not invent facts, names, numbers or formulas that are not in the excerpts.
 - Write a clear, well-organized answer in your own words.
 
