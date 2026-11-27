@@ -1,77 +1,100 @@
-from typing import Dict, Any, List, Tuple
+import logging
+import re
 from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
 import store
 from local_llm import answer_with_ollama
-import re
-import json
+
+logger = logging.getLogger(__name__)
+
+# One stop-word list for retrieval and reranking.
+STOP_WORDS = frozenset({
+    "a", "about", "an", "are", "details", "for", "i", "in", "information", "is", "me", "more",
+    "my", "note", "notes", "of", "our", "please", "provide", "tell", "the", "to", "us", "we",
+    "what", "whats", "will", "you", "your",
+})
+
+
+def tokenize(text: str) -> List[str]:
+    r"""Unique lowercase \w+ terms, minus stop words and 1-character terms.
+
+    Apostrophes (straight or curly) are not \w, so "Newton's" -> "newton" + "s" and the "s" is dropped.
+    """
+    terms = re.findall(r"\w+", text.lower())
+    return list(dict.fromkeys(t for t in terms if len(t) > 1 and t not in STOP_WORDS))
+
+
+def _keyword_match(terms: List[str], text: str) -> Tuple[int, int]:
+    """(terms found as whole words, terms found only inside longer words)."""
+    text = text.lower()
+    whole = sum(1 for t in terms if re.search(rf"\b{re.escape(t)}\b", text))
+    return whole, sum(1 for t in terms if t in text) - whole
+
+
+_corpus: Dict[str, Any] = {"key": None, "by_id": {}}
+
+
+def _get_corpus(collection) -> Dict[str, Tuple[str, Dict[str, Any]]]:
+    """All chunks by id, re-fetched only when the collection is rebuilt or its size changes."""
+    key = (collection.id, collection.count())
+    if _corpus["key"] != key:
+        data = collection.get(include=["documents", "metadatas"])
+        _corpus["by_id"] = dict(zip(data["ids"], zip(data["documents"], data["metadatas"])))
+        _corpus["key"] = key
+    return _corpus["by_id"]
+
+
+def _first(result: Dict[str, Any], key: str) -> list:
+    return (result.get(key) or [[]])[0] or []
+
+
+def _search_rows(query: str, top_k: int) -> List[Dict[str, Any]]:
+    """Semantic search merged with keyword scoring over the whole corpus, best first.
+
+    Score: semantic rank r (0-based) adds (top_k - r) * 10; each query term adds 10 if it
+    appears as a whole word, 3 if only inside a longer word. Keyword-only rows have distance None.
+    """
+    collection = store.get_collection()
+    if collection.count() == 0:
+        return []
+
+    semantic = store.query_documents(query, top_k)
+    ids, docs = _first(semantic, "ids"), _first(semantic, "documents")
+    metas, dists = _first(semantic, "metadatas"), _first(semantic, "distances")
+    terms = tokenize(query)
+
+    rows: Dict[str, Dict[str, Any]] = {}
+    for rank, doc_id in enumerate(ids):
+        whole, partial = _keyword_match(terms, docs[rank])
+        rows[doc_id] = {
+            "id": doc_id, "document": docs[rank], "metadata": metas[rank],
+            "distance": dists[rank] if rank < len(dists) else None,
+            "keyword_hits": whole, "score": (top_k - rank) * 10 + 10 * whole + 3 * partial,
+        }
+    for doc_id, (text, meta) in _get_corpus(collection).items():
+        if doc_id in rows:
+            continue
+        whole, partial = _keyword_match(terms, text)
+        if whole or partial:
+            rows[doc_id] = {
+                "id": doc_id, "document": text, "metadata": meta, "distance": None,
+                "keyword_hits": whole, "score": 10 * whole + 3 * partial,
+            }
+    return sorted(rows.values(), key=lambda r: r["score"], reverse=True)[:top_k]
+
 
 def hybrid_search(query: str, top_k: int) -> Dict[str, Any]:
-    """
-    Hybrid search combining:
-    1. Semantic search (ChromaDB)
-    2. BM25-style keyword matching
-    
-    Returns merged results, ranked by a combination of both signals.
-    """
-    # Step 1: Get semantic results
-    semantic_results = store.query_documents(query, top_k)
-    semantic_docs = semantic_results.get("documents", [[]])[0]
-    semantic_metas = semantic_results.get("metadatas", [[]])[0]
-    
-    # Step 2: Get all documents for keyword-based search
-    all_docs = store.get_collection().get()
-    all_ids = all_docs['ids']
-    all_documents = all_docs['documents']
-    all_metadatas = all_docs['metadatas']
-    
-    # Step 3: Score all documents using BM25-like keyword matching
-    query_terms = set(re.findall(r'\w+', query.lower()))
-    # Remove common stop words
-    stop_words = {"what", "are", "my", "the", "a", "an", "is", "about", "in", "of", "for", "to", 
-                  "you", "i", "me", "we", "notes", "note", "please", "provide", "information"}
-    query_terms = query_terms - stop_words
-    
-    keyword_scores = {}
-    for doc_id, doc_text in zip(all_ids, all_documents):
-        doc_lower = doc_text.lower()
-        score = 0
-        for term in query_terms:
-            # Count occurrences with boost for whole words
-            if f" {term} " in f" {doc_lower} ":
-                score += 10  # Exact word match
-            elif term in doc_lower:
-                score += 3   # Substring match
-        keyword_scores[doc_id] = score
-    
-    # Step 4: Merge results - prioritize semantic + keyword combo
-    merged = {}
-    for i, (doc_id, doc, meta) in enumerate(zip(semantic_results.get("ids", [[]]), semantic_docs, semantic_metas)):
-        if i < len(semantic_docs):
-            semantic_rank = i
-            keyword_score = keyword_scores.get(doc_id, 0)
-            # Combined score: favor keyword matches but also consider semantic ranking
-            combined_score = (top_k - semantic_rank) * 10 + keyword_score
-            merged[doc_id] = (doc, meta, combined_score)
-    
-    # Add keyword-only results that weren't in semantic top-k
-    for doc_id, keyword_score in keyword_scores.items():
-        if keyword_score > 0 and doc_id not in merged:
-            # Find the document
-            idx = all_ids.index(doc_id)
-            merged[doc_id] = (all_documents[idx], all_metadatas[idx], keyword_score)
-    
-    # Sort by combined score descending
-    sorted_results = sorted(merged.values(), key=lambda x: x[2], reverse=True)
-    
-    # Return top-k results
-    if sorted_results:
-        result_docs, result_metas, _ = zip(*sorted_results[:top_k])
-        return {
-            "documents": [list(result_docs)],
-            "metadatas": [list(result_metas)]
-        }
-    
-    return {"documents": [[]], "metadatas": [[]]}
+    """Chroma-style view of _search_rows (nested lists, one per query) for /debug/retrieve."""
+    rows = _search_rows(query, top_k)
+    return {
+        "ids": [[r["id"] for r in rows]],
+        "documents": [[r["document"] for r in rows]],
+        "metadatas": [[r["metadata"] for r in rows]],
+        "distances": [[r["distance"] for r in rows]],
+        "keyword_hits": [[r["keyword_hits"] for r in rows]],
+    }
+
 
 def answer_rag_question(query: str, top_k: int = 5, mode: str = "rag") -> Dict[str, Any]:
     """
