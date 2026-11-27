@@ -3,6 +3,7 @@ import uuid
 
 import pytest
 
+import rag
 import store
 
 
@@ -53,5 +54,22 @@ def fake_store(monkeypatch):
         monkeypatch.setattr(store, "get_collection", lambda: collection)
         monkeypatch.setattr(store, "embed_texts", lambda texts: [[0.0] for _ in texts])
         return collection
+
+    return install
+
+
+@pytest.fixture
+def fake_llm(monkeypatch):
+    """Make the LLM return `answer`; returns the list of recorded calls."""
+
+    def install(answer):
+        calls = []
+
+        def fake(prompt, options=None):
+            calls.append({"prompt": prompt, "options": options})
+            return answer
+
+        monkeypatch.setattr(rag, "answer_with_ollama", fake)
+        return calls
 
     return install

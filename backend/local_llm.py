@@ -4,7 +4,7 @@ import subprocess
 from config import settings
 
 
-def answer_with_ollama(prompt: str) -> str:
+def answer_with_ollama(prompt: str, options: dict | None = None) -> str:
     """
     Call Ollama HTTP API (preferred) and fallback to CLI if needed.
     Raises RuntimeError on failure so callers can return structured HTTP errors.
@@ -20,6 +20,7 @@ def answer_with_ollama(prompt: str) -> str:
             "temperature": 0.7,
             "num_predict": 600,
             "gpu": False,
+            **(options or {}),
         }
     }
 
