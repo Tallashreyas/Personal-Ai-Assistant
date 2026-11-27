@@ -38,7 +38,10 @@ This generates a `dist/` folder with the optimized frontend assets.
 
 ## Notes
 
-- The frontend talks to the backend at `http://localhost:8000` by default.
+- The frontend talks to the backend at `http://localhost:8000` by default. Override it with
+  `VITE_API_URL` in `frontend/.env.local` (see `.env.example`).
+- Requests time out after 150 s (`VITE_API_TIMEOUT_MS`). Keep this above the backend's `OLLAMA_TIMEOUT`.
+- Answers marked **general knowledge** did not use your documents (LLM mode, or no relevant chunk found).
 - The chat UI supports two modes:
   - `RAG` mode: searches your documents and answers using relevant context
   - `LLM` mode: answers directly from the model without retrieval

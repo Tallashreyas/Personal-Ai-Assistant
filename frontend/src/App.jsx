@@ -2,13 +2,45 @@ import { useState, useRef, useEffect } from 'react'
 import axios from 'axios'
 import './App.css'
 
-const API_BASE_URL = 'http://localhost:8000'
+const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+// Must exceed the backend's OLLAMA_TIMEOUT (120 s by default) so the backend's own error can arrive.
+const REQUEST_TIMEOUT_MS = Number(import.meta.env.VITE_API_TIMEOUT_MS) || 150000
+
+const describeError = (err) => {
+  if (err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT') {
+    return `No answer after ${REQUEST_TIMEOUT_MS / 1000} s. The model may be overloaded or too large; try again or use a smaller OLLAMA_MODEL.`
+  }
+  if (!err.response) {
+    return `Can't reach the backend at ${API_BASE_URL}. Is it running?`
+  }
+  const detail = err.response.data?.detail
+  if (Array.isArray(detail)) {
+    return detail.map((d) => d.msg).join('; ') // FastAPI validation errors (422)
+  }
+  return detail || err.message
+}
+
+const basename = (path) => String(path).split(/[\\/]/).pop()
+
+// One chip per file, listing the chunk numbers that were used from it.
+const groupSources = (sources) => {
+  const byFile = new Map()
+  for (const source of sources) {
+    const path = typeof source === 'string' ? source : source?.source_path || source?.filename || 'Unknown source'
+    const name = basename(path)
+    const entry = byFile.get(name) || { name, path, chunks: [] }
+    if (source?.chunk_index !== undefined && !entry.chunks.includes(source.chunk_index)) {
+      entry.chunks.push(source.chunk_index)
+    }
+    byFile.set(name, entry)
+  }
+  return [...byFile.values()]
+}
 
 function App() {
   const [messages, setMessages] = useState([])
   const [inputValue, setInputValue] = useState('')
   const [isLoading, setIsLoading] = useState(false)
-  const [error, setError] = useState(null)
   const [theme, setTheme] = useState('light')
   const [mode, setMode] = useState('rag') // 'rag' or 'llm'
   const messagesEndRef = useRef(null)
@@ -27,7 +59,6 @@ function App() {
 
     const userMessage = inputValue.trim()
     setInputValue('')
-    setError(null)
 
     const newUserMessage = {
       id: Date.now(),
@@ -39,11 +70,11 @@ function App() {
     setIsLoading(true)
 
     try {
-      const response = await axios.post(`${API_BASE_URL}/chat`, {
-        query: userMessage,
-        top_k: 3,
-        mode
-      })
+      const response = await axios.post(
+        `${API_BASE_URL}/chat`,
+        { query: userMessage, top_k: 3, mode },
+        { timeout: REQUEST_TIMEOUT_MS }
+      )
 
       console.log('chat response', response.data)
 
@@ -56,18 +87,17 @@ function App() {
         role: 'assistant',
         content: answerText,
         sources: response.data.sources || [],
+        usedDocuments: response.data.used_documents,
         timestamp: new Date()
       }
-      
+
       setMessages(prev => [...prev, assistantMessage])
     } catch (err) {
       console.error('Error sending message:', err)
-      setError(err.response?.data?.detail || err.message || 'Failed to get response from server')
-      
       const errorMessage = {
         id: Date.now() + 1,
         role: 'assistant',
-        content: `Error: ${err.response?.data?.detail || err.message || 'Failed to get response. Please check if the backend server is running.'}`,
+        content: `Error: ${describeError(err)}`,
         isError: true,
         timestamp: new Date()
       }
@@ -86,25 +116,11 @@ function App() {
 
   const handleClear = () => {
     setMessages([])
-    setError(null)
   }
 
   const toggleTheme = () => {
     setTheme(prev => (prev === 'light' ? 'dark' : 'light'))
     document.documentElement.setAttribute('data-theme', theme === 'light' ? 'dark' : 'light')
-  }
-
-  const formatSourcePath = (source) => {
-    if (typeof source === 'string') {
-      return source
-    }
-    if (source?.source_path) {
-      return source.source_path
-    }
-    if (source?.filename) {
-      return source.filename
-    }
-    return 'Unknown source'
   }
 
   return (
@@ -166,6 +182,9 @@ function App() {
                 <span className="message-time">
                   {message.timestamp.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                 </span>
+                {message.usedDocuments === false && (
+                  <span className="answer-badge" title="Not based on your documents">general knowledge</span>
+                )}
               </div>
               <div className={`message-text ${message.isError ? 'error-text' : ''}`}>
                 {message.content}
@@ -175,11 +194,13 @@ function App() {
                 <div className="sources-section">
                   <div className="sources-header">Sources</div>
                   <div className="sources-list">
-                    {message.sources.map((source, idx) => (
-                      <span key={idx} className="source-chip" title={formatSourcePath(source)}>
-                        📄 {formatSourcePath(source)}
-                        {source.chunk_index !== undefined && (
-                          <span className="source-meta"> • chunk {source.chunk_index}</span>
+                    {groupSources(message.sources).map((file) => (
+                      <span key={file.name} className="source-chip" title={file.path}>
+                        📄 {file.name}
+                        {file.chunks.length > 0 && (
+                          <span className="source-meta">
+                            {' '}• {file.chunks.length === 1 ? 'chunk' : 'chunks'} {file.chunks.join(', ')}
+                          </span>
                         )}
                       </span>
                     ))}
@@ -207,12 +228,6 @@ function App() {
 
         <div ref={messagesEndRef} />
       </div>
-
-      {error && (
-        <div className="error-banner">
-          {error}
-        </div>
-      )}
 
       <form className="chat-input-form" onSubmit={handleSend}>
         <textarea

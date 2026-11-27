@@ -394,15 +394,6 @@ body::before {
   cursor: not-allowed;
 }
 
-.error-banner {
-  margin: 0 2rem 1rem;
-  padding: 1rem 1.25rem;
-  border-radius: 18px;
-  background: rgba(248, 113, 113, 0.12);
-  color: #fee2e2;
-  border: 1px solid rgba(248, 113, 113, 0.18);
-}
-
 @media (max-width: 860px) {
   .message-content,
   .chat-input-form,
@@ -474,6 +465,17 @@ body::before {
   font-size: 0.78rem;
 }
 
+.answer-badge {
+  margin-left: 0.6rem;
+  padding: 0.1rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--chip-bg);
+  color: var(--text-muted);
+  font-size: 0.72rem;
+  text-transform: none;
+}
+
 .loading-indicator {
   display: flex;
   gap: 0.45rem;
@@ -495,14 +497,6 @@ body::before {
 @keyframes bounce {
   0%, 80%, 100% { transform: scale(0); opacity: 0.5; }
   40% { transform: scale(1); opacity: 1; }
-}
-
-.error-banner {
-  padding: 0.75rem 1.75rem;
-  background-color: #fee2e2;
-  color: #991b1b;
-  border-top: 1px solid #fecaca;
-  font-size: 0.9rem;
 }
 
 .chat-input-form {
