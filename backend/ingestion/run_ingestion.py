@@ -30,21 +30,16 @@ def collect_source_files(data_dir: Path) -> List[Path]:
         for path in folder.rglob("*"):
             if path.is_file() and path.suffix.lower() in exts:
                 files.append(path)
-    return files
+    return sorted(files)
 
 
-def build_doc_id(path: Path, index: int) -> str:
-    # Create stable chunk ID relative to data folder
-    root = get_project_root()
-    try:
-        relative = path.relative_to(root / "data")
-        rel_str = str(relative).replace("\\", "/")
-    except ValueError:
-        rel_str = path.name
-    return f"data/{rel_str}_chunk_{index}"
+def build_doc_id(source_path: str, index: int) -> str:
+    """Stable chunk ID from the path relative to data/, e.g. "data/notes/a.txt_chunk_0"."""
+    return f"data/{source_path}_chunk_{index}"
 
 
-def run_ingestion() -> None:
+def run_ingestion() -> List[Dict[str, Any]]:
+    """Parse and chunk every file in data/, write data/index_raw.json and return its records."""
     project_root = get_project_root()
     data_dir = project_root / "data"
 
@@ -67,9 +62,11 @@ def run_ingestion() -> None:
             print(f"  !! Failed to parse {file_path}: {e}")
             continue
 
+        # Relative to data/ with forward slashes: portable, and no local user paths leak to the UI.
+        source_path = file_path.relative_to(data_dir).as_posix()
         chunks = rag_chunk_text(
             text,
-            source=str(file_path),
+            source=source_path,
             max_tokens=300,
             overlap_tokens=60,
             extra_metadata={"source_type": source_type}
@@ -78,8 +75,8 @@ def run_ingestion() -> None:
 
         for chunk in chunks:
             record = {
-                "doc_id": build_doc_id(file_path, chunk.chunk_index),
-                "source_path": str(file_path),
+                "doc_id": build_doc_id(source_path, chunk.chunk_index),
+                "source_path": source_path,
                 "source_type": source_type,
                 "chunk_index": chunk.chunk_index,
                 "ingested_at": datetime.now(timezone.utc).isoformat(),
@@ -95,6 +92,7 @@ def run_ingestion() -> None:
         json.dump(all_chunks, f, ensure_ascii=False, indent=2)
 
     print("Ingestion complete.")
+    return all_chunks
 
 
 if __name__ == "__main__":

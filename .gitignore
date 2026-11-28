@@ -1,0 +1,27 @@
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Node / frontend
+node_modules/
+frontend/dist/
+
+# Secrets (keep the templates)
+.env
+.env.*
+!.env.example
+
+# Local vector store
+chroma_store/
+
+# Personal documents and generated index; keep the empty folders
+data/*
+!data/pdfs/
+!data/notes/
+data/pdfs/*
+data/notes/*
+!data/pdfs/.gitkeep
+!data/notes/.gitkeep

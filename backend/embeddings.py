@@ -1,13 +1,17 @@
-from sentence_transformers import SentenceTransformer
+from functools import lru_cache
 from typing import List
+
 from config import settings
 
-# ✅ Better embedding model with improved semantic understanding
-# all-mpnet-base-v2 provides much better semantic matching than all-MiniLM-L6-v2
-# Trade-off: slightly larger (~438MB) and a bit slower, but significantly better quality
-model = SentenceTransformer("all-mpnet-base-v2")
+
+@lru_cache(maxsize=1)
+def get_model():
+    from sentence_transformers import SentenceTransformer  # heavy import, deferred until first use
+
+    return SentenceTransformer(settings.embedding_model)
+
 
 def embed_texts(texts: List[str]) -> List[List[float]]:
     if not texts:
         return []
-    return model.encode(texts).tolist()
+    return get_model().encode(texts).tolist()

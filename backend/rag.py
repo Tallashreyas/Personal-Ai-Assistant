@@ -1,335 +1,438 @@
-from typing import Dict, Any, List, Tuple
-from pathlib import Path
-from store import query_documents, collection
-from local_llm import answer_with_ollama
+"""Retrieval and prompts for the assistant's two modes.
+
+- "rag" (My documents): search the user's indexed notes and PDFs and answer from the excerpts.
+- "llm" (General): answer from the model's general knowledge.
+
+Both modes send the same system prompt and the recent conversation, so the assistant remembers
+what the user told it (their name, what a follow-up question refers to) in either mode.
+"""
+import logging
 import re
-import json
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import PureWindowsPath
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+import store
+from config import settings
+from local_llm import chat, chat_stream
+
+logger = logging.getLogger(__name__)
+
+# One stop-word list for retrieval, reranking and the relevance gate. Question words and
+# greetings are included so that e.g. "how" or "hi" never count as a keyword hit.
+STOP_WORDS = frozenset("""
+a about all also an and any are as at be been but by can could describe details did do does
+explain for from give had has have hello hey hi how i if in information into is it its me more
+my no not note notes of on or our please provide say says should show so some tell than thanks
+that the their them then there these they this those to us was we were what whats when where
+which who why will with would you your
+""".split())
+
+
+def tokenize(text: str) -> List[str]:
+    r"""Unique lowercase \w+ terms, minus stop words and 1-character terms.
+
+    Apostrophes (straight or curly) are not \w, so "Newton's" -> "newton" + "s" and the "s" is dropped.
+    """
+    terms = re.findall(r"\w+", text.lower())
+    return list(dict.fromkeys(t for t in terms if len(t) > 1 and t not in STOP_WORDS))
+
+
+def _keyword_match(terms: List[str], text: str) -> Tuple[int, int]:
+    """(terms found as whole words, terms found only inside longer words)."""
+    text = text.lower()
+    whole = sum(1 for t in terms if re.search(rf"\b{re.escape(t)}\b", text))
+    return whole, sum(1 for t in terms if t in text) - whole
+
+
+_corpus: Dict[str, Any] = {"key": None, "by_id": {}}
+
+
+def _get_corpus(collection) -> Dict[str, Tuple[str, Dict[str, Any]]]:
+    """All chunks by id, re-fetched only when the collection is rebuilt or its size changes."""
+    key = (collection.id, collection.count())
+    if _corpus["key"] != key:
+        data = collection.get(include=["documents", "metadatas"])
+        _corpus["by_id"] = dict(zip(data["ids"], zip(data["documents"], data["metadatas"])))
+        _corpus["key"] = key
+    return _corpus["by_id"]
+
+
+def _first(result: Dict[str, Any], key: str) -> list:
+    return (result.get(key) or [[]])[0] or []
+
+
+def _search_rows(query: str, top_k: int) -> List[Dict[str, Any]]:
+    """Semantic search merged with keyword scoring over the whole corpus, best first.
+
+    Score: semantic rank r (0-based) adds (top_k - r) * 10; each query term adds 10 if it
+    appears as a whole word, 3 if only inside a longer word. Keyword-only rows have distance None.
+    """
+    with store.index_lock:
+        collection = store.get_collection()
+        if collection is None or collection.count() == 0:
+            return []
+
+        semantic = store.query_documents(query, top_k)
+        ids, docs = _first(semantic, "ids"), _first(semantic, "documents")
+        metas, dists = _first(semantic, "metadatas"), _first(semantic, "distances")
+        terms = tokenize(query)
+
+        rows: Dict[str, Dict[str, Any]] = {}
+        for rank, doc_id in enumerate(ids):
+            whole, partial = _keyword_match(terms, docs[rank])
+            rows[doc_id] = {
+                "id": doc_id, "document": docs[rank], "metadata": metas[rank],
+                "distance": dists[rank] if rank < len(dists) else None,
+                "keyword_hits": whole, "score": (top_k - rank) * 10 + 10 * whole + 3 * partial,
+            }
+        for doc_id, (text, meta) in _get_corpus(collection).items():
+            if doc_id in rows:
+                continue
+            whole, partial = _keyword_match(terms, text)
+            if whole or partial:
+                rows[doc_id] = {
+                    "id": doc_id, "document": text, "metadata": meta, "distance": None,
+                    "keyword_hits": whole, "score": 10 * whole + 3 * partial,
+                }
+    return sorted(rows.values(), key=lambda r: r["score"], reverse=True)[:top_k]
+
 
 def hybrid_search(query: str, top_k: int) -> Dict[str, Any]:
-    """
-    Hybrid search combining:
-    1. Semantic search (ChromaDB)
-    2. BM25-style keyword matching
-    
-    Returns merged results, ranked by a combination of both signals.
-    """
-    # Step 1: Get semantic results
-    semantic_results = query_documents(query, top_k)
-    semantic_docs = semantic_results.get("documents", [[]])[0]
-    semantic_metas = semantic_results.get("metadatas", [[]])[0]
-    
-    # Step 2: Get all documents for keyword-based search
-    all_docs = collection.get()
-    all_ids = all_docs['ids']
-    all_documents = all_docs['documents']
-    all_metadatas = all_docs['metadatas']
-    
-    # Step 3: Score all documents using BM25-like keyword matching
-    query_terms = set(re.findall(r'\w+', query.lower()))
-    # Remove common stop words
-    stop_words = {"what", "are", "my", "the", "a", "an", "is", "about", "in", "of", "for", "to", 
-                  "you", "i", "me", "we", "notes", "note", "please", "provide", "information"}
-    query_terms = query_terms - stop_words
-    
-    keyword_scores = {}
-    for doc_id, doc_text in zip(all_ids, all_documents):
-        doc_lower = doc_text.lower()
-        score = 0
-        for term in query_terms:
-            # Count occurrences with boost for whole words
-            if f" {term} " in f" {doc_lower} ":
-                score += 10  # Exact word match
-            elif term in doc_lower:
-                score += 3   # Substring match
-        keyword_scores[doc_id] = score
-    
-    # Step 4: Merge results - prioritize semantic + keyword combo
-    merged = {}
-    for i, (doc_id, doc, meta) in enumerate(zip(semantic_results.get("ids", [[]]), semantic_docs, semantic_metas)):
-        if i < len(semantic_docs):
-            semantic_rank = i
-            keyword_score = keyword_scores.get(doc_id, 0)
-            # Combined score: favor keyword matches but also consider semantic ranking
-            combined_score = (top_k - semantic_rank) * 10 + keyword_score
-            merged[doc_id] = (doc, meta, combined_score)
-    
-    # Add keyword-only results that weren't in semantic top-k
-    for doc_id, keyword_score in keyword_scores.items():
-        if keyword_score > 0 and doc_id not in merged:
-            # Find the document
-            idx = all_ids.index(doc_id)
-            merged[doc_id] = (all_documents[idx], all_metadatas[idx], keyword_score)
-    
-    # Sort by combined score descending
-    sorted_results = sorted(merged.values(), key=lambda x: x[2], reverse=True)
-    
-    # Return top-k results
-    if sorted_results:
-        result_docs, result_metas, _ = zip(*sorted_results[:top_k])
-        return {
-            "documents": [list(result_docs)],
-            "metadatas": [list(result_metas)]
-        }
-    
-    return {"documents": [[]], "metadatas": [[]]}
+    """Chroma-style view of _search_rows (nested lists, one per query) for /debug/retrieve."""
+    rows = _search_rows(query, top_k)
+    return {
+        "ids": [[r["id"] for r in rows]],
+        "documents": [[r["document"] for r in rows]],
+        "metadatas": [[r["metadata"] for r in rows]],
+        "distances": [[r["distance"] for r in rows]],
+        "keyword_hits": [[r["keyword_hits"] for r in rows]],
+    }
 
-def answer_rag_question(query: str, top_k: int = 5, mode: str = "rag") -> Dict[str, Any]:
-    """
-    mode:
-    - "rag": answer from documents when available.
-    - "llm": bypass retrieval and answer from general model knowledge.
-    """
-    is_general_mode = mode == "llm"
 
-    if is_general_mode:
-        general_prompt = f"""Answer fully and helpfully in multiple paragraphs, similar in depth to ChatGPT.
-Be clear, organized, and cover the key points the question implies.
-Question: {query}"""
-        try:
-            general_answer = answer_with_ollama(general_prompt).strip()
-        except Exception as e:
-            # Surface LLM errors to the API layer
-            raise RuntimeError(f"LLM error: {e}")
-        if not general_answer:
-            general_answer = "No answer available."
-        return {"answer": general_answer, "context": "", "sources": []}
+def indexed_files() -> List[Dict[str, Any]]:
+    """[{"path", "type", "chunks"}] for every file in the index, sorted by path."""
+    with store.index_lock:
+        collection = store.get_collection()
+        if collection is None or collection.count() == 0:
+            return []
+        corpus = _get_corpus(collection)
+    files: Dict[str, Dict[str, Any]] = {}
+    for _text, meta in corpus.values():
+        path = str(meta.get("source_path", "?"))
+        entry = files.setdefault(path, {"path": path, "type": meta.get("source_type"), "chunks": 0})
+        entry["chunks"] += 1
+    return sorted(files.values(), key=lambda f: f["path"].lower())
 
-    # Hybrid search: combine semantic + keyword matching
-    results = hybrid_search(query, top_k * 2)  # Get 2x more for better reranking
-    docs = results.get("documents", [[]])[0]
-    metas = results.get("metadatas", [[]])[0]
 
-    # If no documents retrieved, fall back to general LLM response
-    if not docs:
-        general_prompt = f"""Answer fully and helpfully in multiple paragraphs, similar in depth to ChatGPT.
-Be clear, organized, and cover the key points the question implies.
-Question: {query}"""
-        general_answer = answer_with_ollama(general_prompt).strip()
-        if not general_answer:
-            general_answer = "No answer available."
-        return {"answer": general_answer, "context": "", "sources": []}
+# --- Prompts ------------------------------------------------------------------------------
 
-    # Keep prompt compact for speed
-    max_chars = 3200
-    joined = "\n---\n".join(docs)
-    context = joined[:max_chars]
+GUIDELINES = """How to respond:
+- Be warm, clear and genuinely helpful. Match the length to the question: a sentence or two for simple questions, structured detail for complex ones.
+- Use Markdown when it helps: short paragraphs, bullet or numbered lists, **bold** for key terms, and code blocks for code.
+- Remember what the user tells you in this conversation (their name, plans, preferences) and use it naturally when it is relevant.
+- Don't make things up. If you aren't sure about something, say so.
+- Some messages include excerpts from the user's own documents together with instructions for that message. Follow them."""
 
-    stop_words = {"what", "whats", "are", "is", "the", "a", "an", "about", "in", "of", "for", "to",
-                  "my", "your", "you", "i", "me", "we", "our", "us",
-                  "note", "notes", "please", "provide", "information", "more", "details", "tell", "s"}
+DOCS_MESSAGE = """Excerpts from my documents:
 
-    def tokenize(text: str):
-        # Normalize fancy apostrophes to plain
-        normalized = text.lower().replace("’", "'").replace("‘", "'").replace("`", "'").replace("´", "'")
-        return [t for t in re.findall(r"\w+", normalized) if t and t not in stop_words]
-
-    query_terms = tokenize(query)
-    context_lower = context.lower()
-
-    # Filter by explicit source hints in query (e.g., "pdf", "note")
-    preferred_source = None
-    q_lower = query.lower()
-    if "pdf" in q_lower or "slides" in q_lower:
-        preferred_source = "pdf"
-    elif "note" in q_lower or "notes" in q_lower:
-        preferred_source = "note"
-
-    def filter_by_source(docs, metas, source):
-        if not source:
-            return docs, metas
-        filtered = [(d, m) for d, m in zip(docs, metas) if m.get("source_type") == source]
-        if filtered:
-            fd, fm = zip(*filtered)
-            return list(fd), list(fm)
-        return docs, metas  # fall back if nothing matched
-
-    docs, metas = filter_by_source(docs, metas, preferred_source)
-
-    # Rerank retrieved chunks by keyword matches in content + metadata
-    def rerank_by_content_and_metadata(docs, metas, orig_query_lower):
-        scored = []
-        doc_lower_texts = [d.lower() for d in docs]
-        
-        for idx, (doc, meta) in enumerate(zip(docs, metas)):
-            path = str(meta.get("source_path", "")).lower()
-            filename = Path(path).name.lower()
-            doc_text = doc_lower_texts[idx]
-            score = 0
-            
-            # Boost score for keyword matches in document text
-            for term in query_terms:
-                if term:
-                    # Exact word match in text (higher boost)
-                    if f" {term} " in f" {doc_text} ":
-                        score += 3
-                    # Substring match in text
-                    elif term in doc_text:
-                        score += 1
-                    # Match in filename/path
-                    if term in path or term in filename:
-                        score += 2
-            
-            # Boost for specific source types if mentioned in query (check original query)
-            if any(t in {"lecture", "chapter", "slides"} for t in query_terms) and meta.get("source_type") == "pdf":
-                score += 2
-            if ("note" in orig_query_lower or "notes" in orig_query_lower) and meta.get("source_type") == "note":
-                score += 5  # Strong boost for note type when asking about notes
-            
-            scored.append((score, idx, doc, meta))
-        
-        scored.sort(key=lambda x: (-x[0], x[1]))
-        return [s[2] for s in scored], [s[3] for s in scored]
-
-    docs, metas = rerank_by_content_and_metadata(docs, metas, q_lower)
-    joined = "\n---\n".join(docs)
-    context = joined[:max_chars]
-
-    # Prompt: force using the provided context and forbid refusals/meta
-    prompt = f"""You are answering using the provided context only.
-
-Question: {query}
-
-Context:
 {context}
 
-Instructions:
-- Use the context to answer; the context IS provided above.
-- Do not say you lack access or cannot see the context.
-- Write a thorough answer in multiple paragraphs (like ChatGPT), paraphrased (no verbatim copy).
-- Be clear, organized, and include the key details from the context.
-- Do not mention "context" or "documents" in the answer.
+Use these excerpts to answer my message below.
+- For anything about the documents' subject matter, use only what the excerpts say. Don't add facts, names, numbers or formulas that aren't in them.
+- If the excerpts only briefly mention it, tell me exactly what they say. If they don't cover it, say that my documents don't cover it.
+- If my message is about me or our conversation rather than the documents, answer from our conversation instead.
 
-Answer:"""
+My message: {query}"""
 
-    # Helper: extract most relevant sentence(s) based on query terms
-    def extract_relevant_sentence() -> str:
-        stop_words = {"what", "are", "my", "the", "a", "an", "is", "about", "notes", "note", "your", "you", "i", "will", "to", "of", "please", "provide", "information", "more", "details"}
-        query_terms = [t for t in query.lower().split() if t not in stop_words]
-        sentences = [s.strip() for s in context.split('.') if s.strip()]
-        scored = []
-        for sent in sentences:
-            sent_lower = sent.lower()
-            matches = sum(1 for term in query_terms if term in sent_lower)
-            scored.append((matches, sent))
-        scored.sort(key=lambda x: x[0], reverse=True)
-        if scored:
-            best_score, best_sentence = scored[0]
-            # If we found matches, or nothing else is available, return best sentence
-            joined = best_sentence if best_score > 0 else best_sentence
-            return joined[:200] + ("..." if len(joined) > 200 else "")
-        return "No context found"
+NO_MATCH_NOTE = (
+    "(Note from the assistant app: the user's documents were searched and nothing relevant was found. "
+    "If they are asking about their documents, say that their documents don't seem to cover this, then help "
+    "from general knowledge if you can and say that you are doing so.)"
+)
+EMPTY_INDEX_NOTE = (
+    "(Note from the assistant app: no documents are indexed yet. If they ask about their documents, tell them "
+    "to put PDFs in data/pdfs or notes in data/notes and click Re-index in the sidebar.)"
+)
 
-    try:
-        print(f"RAG: calling model with {len(docs)} docs; context length={len(context)}")
-        answer = answer_with_ollama(prompt)
-    except Exception as e:
-        # If the model fails, raise to be handled by API layer
-        raise RuntimeError(f"LLM error during RAG answer: {e}")
+EMPTY_ANSWER = "The model returned an empty answer."
+RAG_OPTIONS = {"temperature": 0.2}  # General mode keeps local_llm's default (0.7)
 
-    # If model returned nothing, fall back immediately with extracted sentence
-    if not answer.strip():
-        answer = extract_relevant_sentence()
 
-    # If the model refuses or claims no access, fall back to manual extraction
-    refusal_markers = [
-        "unable to access",
-        "do not have access",
-        "cannot access",
-        "no access",
-        "cannot see the context",
-        "lack access",
-        "no context available",
-        "unable to provide specific details",
-        "without more context",
-        "provide more information",
-        "cannot provide specific details",
+def system_prompt(profile: Optional[Dict[str, str]] = None, today: Optional[datetime] = None) -> str:
+    """The same in both modes, so Ollama can reuse its cache for the start of the prompt."""
+    today = today or datetime.now()
+    name = settings.assistant_name
+    identity = f"You are {name}, the user's personal AI assistant." if name else "You are the user's personal AI assistant."
+    lines = [
+        f"{identity} You run privately on their own computer, using the {settings.ollama_model} model through Ollama.",
+        f"Today is {today:%A}, {today.day} {today:%B %Y}.",
     ]
+    profile = profile or {}
+    facts = []
+    if profile.get("name"):
+        facts.append(f"- Their name is {profile['name']}.")
+    if profile.get("about"):
+        facts.append(f"- {profile['about']}")
+    if facts:
+        lines += ["", "What you know about the user (they told you this; use it when it is relevant):", *facts]
+    lines += ["", GUIDELINES]
+    return "\n".join(lines)
 
-    if any(marker in answer.lower() for marker in refusal_markers):
-        answer = extract_relevant_sentence()
-    
-    # Check if answer is too similar to context (verbatim copy)
-    # Simple check: if answer is nearly identical to context, extract key info manually
-    answer_lower = answer.lower().strip()
-    context_lower = context.lower().strip()
-    query_lower = query.lower()
-    
-    # Filter out stop words to focus on key terms
-    stop_words = {"what", "are", "my", "the", "a", "an", "is", "about", "notes", "note", "your", "you", "i", "will", "please", "provide", "information", "more", "details"}
-    query_terms = [term for term in query_lower.split() if term not in stop_words]
-    
-    # If answer matches context exactly or is very similar, extract relevant parts
-    if answer_lower == context_lower or (len(context_lower) > 0 and answer_lower in context_lower):
-        # Model copied verbatim - extract sentences that actually answer the query
-        sentences = [s.strip() for s in context.split('.') if s.strip()]
-        relevant_sentences = []
-        
-        # Score sentences by how many key query terms they contain
-        for sentence in sentences:
-            sentence_lower = sentence.lower()
-            # Count how many key query terms appear in this sentence
-            term_matches = sum(1 for term in query_terms if term in sentence_lower)
-            if term_matches > 0:
-                relevant_sentences.append((term_matches, sentence))
-        
-        if relevant_sentences:
-            # Sort by relevance (most query terms first)
-            relevant_sentences.sort(key=lambda x: x[0], reverse=True)
-            # Take the most relevant sentence(s)
-            best_sentence = relevant_sentences[0][1]
-            # If there's a second highly relevant sentence, include it
-            if len(relevant_sentences) > 1 and relevant_sentences[1][0] == relevant_sentences[0][0]:
-                answer = f"{best_sentence}. {relevant_sentences[1][1]}"
-            else:
-                answer = best_sentence
+
+# --- Conversation memory ------------------------------------------------------------------
+
+HISTORY_MESSAGE_CHARS = 6000  # longer earlier messages are cut to this
+HISTORY_STEP = 6  # messages: the history window moves 3 exchanges at a time (see window())
+
+
+def normalize_history(history: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Earlier turns, cleaned up: user/assistant only, non-empty, alternating, starting with a user
+    message and ending with an assistant reply (a question that never got an answer is dropped)."""
+    turns: List[Dict[str, Any]] = []
+    for item in history or []:
+        role, content = item.get("role"), str(item.get("content") or "").strip()
+        if role not in ("user", "assistant") or not content:
+            continue
+        content = content[:HISTORY_MESSAGE_CHARS]
+        if turns and turns[-1]["role"] == role:
+            turns[-1]["content"] += "\n\n" + content
+            turns[-1]["used_documents"] = bool(item.get("used_documents"))
         else:
-            # No direct matches - extract sentences that might be related
-            # Look for sentences near query terms or containing related words
-            answer = context[:150] + "..." if len(context) > 150 else context
-    
-    # Clean up common introductory phrases
-    prefixes_to_remove = [
-        "a summary of the relevant information in the context:",
-        "based on the context,",
-        "according to the context,",
-        "the context",
-        "the notes",
-        "the documents",
-        "here's",
-        "sure,",
-        "the answer is",
-    ]
-    
-    answer_lower = answer.lower()
-    for prefix in prefixes_to_remove:
-        if answer_lower.startswith(prefix):
-            # Remove prefix and clean up
-            answer = answer[len(prefix):].lstrip(": ,").strip()
-            # Capitalize first letter
-            if answer:
-                answer = answer[0].upper() + answer[1:] if len(answer) > 1 else answer.upper()
+            turns.append({"role": role, "content": content, "used_documents": bool(item.get("used_documents"))})
+    while turns and turns[0]["role"] != "user":
+        turns.pop(0)
+    if turns and turns[-1]["role"] == "user":
+        turns.pop()
+    return turns
+
+
+def window(turns: List[Dict[str, Any]], budget: int) -> List[Dict[str, Any]]:
+    """The latest turns that fit in `budget` characters; the oldest are dropped first.
+
+    The window's start moves HISTORY_STEP messages at a time. Ollama reuses its cache for an
+    unchanged start of the prompt, so a window that slid by one exchange on every message would
+    make the model re-read the whole history every time.
+    """
+    sizes = [len(t["content"]) for t in turns]
+    total, start = sum(sizes), 0
+    while start < len(turns) and total > budget:
+        total -= sum(sizes[start:start + HISTORY_STEP])
+        start += HISTORY_STEP
+    return turns[start:]
+
+
+# --- What to search for -------------------------------------------------------------------
+
+SMALL_TALK = re.compile(
+    r"^\W*(hi+|hello+|hey+|hiya|yo|thanks?|thank you( (so|very) much)?|thx|ty|ok(ay)?|cool|great|nice|awesome"
+    r"|perfect|got it|bye|goodbye|see you|good (morning|afternoon|evening|night))\W*$",
+    re.IGNORECASE,
+)
+# Questions about the user, the assistant or the conversation: answered from memory, not the documents.
+ABOUT_US = re.compile(
+    r"\b(my name|who am i|about me|(do|did) you (remember|know) (me|my|who|what)"
+    r"|what did i (just )?(say|tell|ask|write)|your name|who are you|what are you)\b",
+    re.IGNORECASE,
+)
+FOLLOW_UP_TERMS = 3  # a question with this few keywords probably refers to the previous one
+
+
+def _document_thread(turns: List[Dict[str, Any]], limit: int = 2) -> List[str]:
+    """The last questions (up to `limit`) whose answers came from the documents, oldest first."""
+    questions: List[str] = []
+    i = len(turns) - 1
+    while i >= 1 and len(questions) < limit:
+        reply, question = turns[i], turns[i - 1]
+        if reply["role"] != "assistant" or question["role"] != "user" or not reply.get("used_documents"):
             break
-    
-    # Post-process: if model says "no information" or answer lacks query terms, extract directly
-    if any(phrase in answer.lower() for phrase in ["doesn't provide", "cannot answer", "no information", "not provide"]):
-        answer = extract_relevant_sentence()
+        questions.insert(0, question["content"])
+        i -= 2
+    return questions
 
-    # If the final answer still does not contain any key query term, replace with extracted
-    if query_terms and not any(term in answer.lower() for term in query_terms):
-        answer = extract_relevant_sentence()
 
-    # Final guard: if the answer still claims missing context/details, force extraction
-    refusal_phrases_final = [
-        "unable to provide",
-        "without more context",
-        "need more information",
-        "cannot provide specific",
-    ]
-    if any(p in answer.lower() for p in refusal_phrases_final):
-        answer = extract_relevant_sentence()
-    
+def retrieval_query(query: str, turns: List[Dict[str, Any]]) -> Optional[str]:
+    """What to search the documents for, or None when the message isn't about them.
+
+    A short follow-up ("explain the second point") rarely names its topic, so right after an
+    answer from the documents it is searched together with the questions before it.
+    """
+    if SMALL_TALK.match(query) or ABOUT_US.search(query):
+        return None
+    if len(tokenize(query)) <= FOLLOW_UP_TERMS:
+        thread = _document_thread(turns)
+        if thread:
+            return "\n".join([*thread, query])
+    return query
+
+
+# --- Retrieval helpers --------------------------------------------------------------------
+
+PDF_HINT = re.compile(r"\b(pdf|slides)\b")
+NOTE_HINT = re.compile(r"\bnotes?\b")
+
+
+def _basename(source_path: Any) -> str:
+    # PureWindowsPath splits on "/" and "\", so old absolute Windows paths work as well.
+    return PureWindowsPath(str(source_path)).name
+
+
+def _is_relevant(row: Dict[str, Any]) -> bool:
+    """Close enough semantically, or shares a whole word with the query."""
+    distance = row["distance"]
+    return row["keyword_hits"] > 0 or (distance is not None and distance <= settings.rag_max_distance)
+
+
+def _filter_by_source(rows: List[Dict[str, Any]], query: str) -> List[Dict[str, Any]]:
+    """Keep only PDF or note chunks when the query asks for one (falls back to all rows)."""
+    q_lower = query.lower()
+    source = "pdf" if PDF_HINT.search(q_lower) else "note" if NOTE_HINT.search(q_lower) else None
+    filtered = [r for r in rows if source and r["metadata"].get("source_type") == source]
+    return filtered or rows
+
+
+def _rerank(rows: List[Dict[str, Any]], query: str) -> List[Dict[str, Any]]:
+    """Stable sort by keyword matches in the chunk text, file name and source-type hints."""
+    terms = tokenize(query)
+    wants_note = bool(NOTE_HINT.search(query.lower()))
+
+    def score(row: Dict[str, Any]) -> int:
+        meta = row["metadata"]
+        # File name only: folder names (data, users, personal-ai-assistant) would match every chunk.
+        filename = _basename(meta.get("source_path", "")).lower()
+        whole, partial = _keyword_match(terms, row["document"])
+        total = 3 * whole + partial + sum(2 for t in terms if t in filename)
+        if meta.get("source_type") == "pdf" and any(t in {"lecture", "chapter", "slides"} for t in terms):
+            total += 2
+        if meta.get("source_type") == "note" and wants_note:
+            total += 5
+        return total
+
+    return sorted(rows, key=score, reverse=True)
+
+
+def _build_context(rows: List[Dict[str, Any]], budget: int) -> Tuple[str, List[Dict[str, Any]]]:
+    """Whole chunks, labelled with their file, in rank order until `budget` characters are used.
+
+    The first chunk is always included. Returns (context, rows actually included).
+    """
+    parts: List[str] = []
+    used: List[Dict[str, Any]] = []
+    size = 0
+    for row in rows:
+        meta = row["metadata"]
+        label = f"[{len(parts) + 1}] {_basename(meta.get('source_path', '?'))} (chunk {meta.get('chunk_index')})"
+        part = f"{label}\n{row['document']}"
+        new_size = size + len(part) + (2 if parts else 0)  # 2 = "\n\n" separator
+        if parts and new_size > budget:
+            break
+        parts.append(part)
+        used.append(row)
+        size = new_size
+    return "\n\n".join(parts), used
+
+
+# --- Answering ----------------------------------------------------------------------------
+
+@dataclass
+class Prepared:
+    """Everything needed to ask the model, plus what the UI shows next to the answer."""
+
+    mode: str
+    messages: List[Dict[str, str]]
+    options: Dict[str, Any] = field(default_factory=dict)
+    context: str = ""
+    rows: List[Dict[str, Any]] = field(default_factory=list)  # the chunks in `context`
+    used_documents: bool = False
+
+    @property
+    def sources(self) -> List[Dict[str, Any]]:
+        return [r["metadata"] for r in self.rows]
+
+
+def prepare(
+    query: str,
+    top_k: int = 5,
+    mode: str = "rag",
+    history: Optional[List[Dict[str, Any]]] = None,
+    profile: Optional[Dict[str, str]] = None,
+) -> Prepared:
+    """Build the messages for the model: system prompt, recent conversation, then this message
+    (in "rag" mode together with the relevant document excerpts and instructions)."""
+    turns = normalize_history(history)
+    head = [{"role": "system", "content": system_prompt(profile)}]
+    head += [{"role": t["role"], "content": t["content"]} for t in window(turns, settings.chat_history_chars)]
+
+    def ask(content: str) -> List[Dict[str, str]]:
+        return head + [{"role": "user", "content": content}]
+
+    if mode == "llm":
+        return Prepared("llm", ask(query))
+
+    search_for = retrieval_query(query, turns)
+    if search_for is None:  # small talk, or a question about the user or the conversation
+        return Prepared("rag", ask(query))
+
+    # 2x candidates for reranking, minus chunks that are neither close nor share a query word.
+    rows = [r for r in _search_rows(search_for, top_k * 2) if _is_relevant(r)]
+    if not rows:
+        note = NO_MATCH_NOTE if store.chunk_count() else EMPTY_INDEX_NOTE
+        logger.info("RAG: no relevant chunks; answering from general knowledge")
+        return Prepared("rag", ask(f"{query}\n\n{note}"))
+
+    rows = _rerank(_filter_by_source(rows, search_for), search_for)
+    context, used = _build_context(rows, settings.rag_context_chars)
+    logger.info("RAG: using %d of %d chunks; context length=%d", len(used), len(rows), len(context))
+    return Prepared(
+        "rag",
+        ask(DOCS_MESSAGE.format(context=context, query=query)),
+        options=RAG_OPTIONS,
+        context=context,
+        rows=used,
+        used_documents=True,
+    )
+
+
+def _empty_answer(prepared: Prepared) -> str:
+    if not prepared.rows:
+        return EMPTY_ANSWER
+    top = prepared.rows[0]
+    return (f"{EMPTY_ANSWER}\n\nMost relevant snippet ({_basename(top['metadata'].get('source_path', '?'))}):\n"
+            f"{top['document'][:500]}")
+
+
+def generate(prepared: Prepared) -> str:
+    return chat(prepared.messages, options=prepared.options) or _empty_answer(prepared)
+
+
+def generate_stream(prepared: Prepared) -> Iterator[str]:
+    produced = False
+    for piece in chat_stream(prepared.messages, options=prepared.options):
+        produced = produced or bool(piece.strip())
+        yield piece
+    if not produced:
+        yield _empty_answer(prepared)
+
+
+def answer_rag_question(
+    query: str,
+    top_k: int = 5,
+    mode: str = "rag",
+    history: Optional[List[Dict[str, Any]]] = None,
+    profile: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    mode:
+    - "rag": answer from documents when relevant chunks exist, else from general knowledge.
+    - "llm": bypass retrieval and answer from general model knowledge.
+
+    Returns {answer, context, sources, used_documents}; sources are the chunks in `context`.
+    """
+    prepared = prepare(query, top_k, mode, history, profile)
     return {
-        "answer": answer,
-        "context": context,
-        "sources": metas
+        "answer": generate(prepared),
+        "context": prepared.context,
+        "sources": prepared.sources,
+        "used_documents": prepared.used_documents,
     }

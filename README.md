@@ -1,6 +1,6 @@
 # Personal AI Assistant
 
-A full-stack **Retrieval-Augmented Generation (RAG)** application that lets you chat with your own documents. Upload PDFs and notes, index them locally, and ask questions through a modern React chat UI powered by a FastAPI backend, ChromaDB vector search, and Ollama for local LLM inference.
+A private AI assistant that runs entirely on your computer, with two modes: **My documents** answers questions from your own notes and lecture PDFs (and shows which files the answer came from), and **General** answers anything from the model's general knowledge. It remembers the conversation, knows your name, and streams its answers as they are written. Built with React, FastAPI, ChromaDB and Ollama.
 
 ---
 
@@ -8,16 +8,19 @@ A full-stack **Retrieval-Augmented Generation (RAG)** application that lets you 
 
 | Feature | Description |
 |--------|-------------|
-| **RAG chat mode** | Retrieves relevant chunks from your indexed documents and answers using that context |
-| **LLM-only mode** | Bypasses retrieval and answers from the local model’s general knowledge |
-| **Hybrid search** | Combines semantic (embedding) search with BM25-style keyword scoring for better recall |
-| **Smart reranking** | Reranks chunks by query terms, source type (PDF vs note), and filename hints |
-| **Source citations** | Shows which document chunks were used for each answer |
-| **Document ingestion** | Parses PDFs (`.pdf`) and notes (`.txt`, `.md`) from a `data/` folder |
-| **Token-aware chunking** | Sentence-aware splitting with overlap for high-quality retrieval |
-| **Local-first stack** | Runs embeddings and generation on your machine—no cloud API required |
-| **Modern chat UI** | React + Vite frontend with light/dark theme, loading states, and error handling |
-| **Graceful fallbacks** | Falls back to general LLM answers when no documents match; handles model refusals |
+| **Two modes** | **My documents** (retrieval-augmented: answers only from your indexed files) and **General** (the model's own knowledge). Each answer is marked with where it came from |
+| **Conversation memory** | Every message is sent with the recent conversation, so follow-ups and things you said earlier ("my name is …") are remembered, in both modes |
+| **Long-term memory** | Your name and a few lines about you (Memory panel) are part of every chat; "my name is …" is saved there automatically, with Undo |
+| **Fast first answer** | The model is loaded into memory when the backend starts and when the app opens, and kept loaded (`OLLAMA_KEEP_ALIVE`), so you don't wait for it on the first question |
+| **Streaming answers** | Text appears as the model writes it; a Stop button ends an answer early |
+| **Chat history** | Chats are listed in the sidebar and saved in your browser |
+| **Hybrid search** | Semantic (embedding) search plus keyword scoring: each query term found as a whole word in a chunk adds 10, found only inside a longer word adds 3 (not BM25) |
+| **Follow-up questions** | A short follow-up right after an answer from your documents ("explain the second point") is searched together with the question before it |
+| **Relevance gate** | Chunks are used only if they are within `RAG_MAX_DISTANCE` (cosine) or share a word with the question; otherwise the assistant says your documents don't cover it |
+| **Source citations** | Shows exactly the files (and parts) that were sent to the model |
+| **Re-index from the app** | One click re-reads `data/` and rebuilds the index inside the running backend |
+| **Local-first** | Embeddings and generation run on your machine; no cloud API, no web fonts |
+| **Light and dark theme** | Follows your system setting; switch in the top bar |
 
 ---
 
@@ -26,39 +29,39 @@ A full-stack **Retrieval-Augmented Generation (RAG)** application that lets you 
 ```mermaid
 flowchart LR
     subgraph Frontend
-        UI[React Chat UI]
+        UI[React chat UI]
     end
 
     subgraph Backend
-        API[FastAPI /chat]
-        RAG[RAG Pipeline]
-        LLM[Ollama gemma:2b]
+        API[FastAPI]
+        RAG[rag.py: retrieval, memory, prompts]
+        LLM[Ollama /api/chat]
         EMB[Sentence Transformers]
         STORE[ChromaDB]
+        IDX[indexer.py]
     end
 
-    subgraph Data Pipeline
+    subgraph Documents
         FILES[data/pdfs + data/notes]
-        ING[Ingestion + Chunker]
-        IDX[index_raw.json]
-        BUILD[build_vector_store.py]
     end
 
-    UI -->|POST /chat| API
+    UI -->|POST /chat/stream: message, history, profile| API
+    UI -->|GET /status, POST /warmup, POST /documents/reindex| API
     API --> RAG
     RAG --> STORE
     RAG --> EMB
     RAG --> LLM
-    FILES --> ING --> IDX --> BUILD --> STORE
+    IDX --> FILES
+    IDX --> STORE
 ```
 
-**Request flow (RAG mode):**
+**What happens when you send a message:**
 
-1. User sends a question from the frontend.
-2. Backend runs hybrid search over ChromaDB (semantic + keyword).
-3. Top chunks are reranked and trimmed into a context window.
-4. Ollama generates an answer grounded in that context.
-5. Response includes the answer, context snippet, and source metadata.
+1. The frontend sends the message, the mode, the conversation so far and your Memory (name, about you).
+2. The backend builds the prompt: the same system prompt in both modes (who the assistant is, today's date, what it knows about you), then the most recent part of the conversation that fits in `CHAT_HISTORY_CHARS`.
+3. **My documents** mode: hybrid search over ChromaDB. Chunks that are neither within `RAG_MAX_DISTANCE` nor share a word with the question are dropped; the rest are reranked and added, whole and labelled with their file, until `RAG_CONTEXT_CHARS`. They go into the message with instructions to answer only from them (temperature 0.2). Small talk and questions about you or the conversation ("what's my name?") skip the search.
+4. **General** mode: the message goes to the model as is (temperature 0.7).
+5. The answer streams back as newline-delimited JSON: first which sources were used, then the text as it is written.
 
 ---
 
@@ -66,14 +69,14 @@ flowchart LR
 
 | Layer | Technologies |
 |-------|----------------|
-| **Frontend** | React 19, Vite 7, Axios, custom CSS (glassmorphism-style UI) |
+| **Frontend** | React 19, Vite 7, custom CSS (no UI library), a small built-in Markdown renderer |
 | **Backend** | FastAPI, Uvicorn, Pydantic |
-| **Vector DB** | ChromaDB (persistent local store) |
-| **Embeddings** | `sentence-transformers` — `all-mpnet-base-v2` |
-| **LLM** | [Ollama](https://ollama.com/) — default model `gemma:2b` |
+| **Vector DB** | ChromaDB 1.x (persistent local store) |
+| **Embeddings** | `sentence-transformers` — `all-mpnet-base-v2` (768-dim) |
+| **LLM** | [Ollama](https://ollama.com/) chat API — default model `gemma:2b` |
 | **Document parsing** | `pypdf` (PDF), plain text / Markdown readers |
 | **Chunking** | `tiktoken` (token-based, sentence-aware) |
-| **Config** | `python-dotenv` (optional OpenAI key; local LLM is default) |
+| **Config** | Environment variables, optionally from a `.env` file (`python-dotenv`) |
 
 ---
 
@@ -82,34 +85,40 @@ flowchart LR
 ```
 personal-ai-assistant/
 ├── README.md                 # This file
-├── .env                      # Optional secrets (not committed)
+├── .env.example              # All settings with defaults (copy to .env)
 ├── backend/
-│   ├── main.py               # FastAPI app — /health, /chat endpoints
-│   ├── rag.py                # RAG pipeline, hybrid search, reranking
-│   ├── local_llm.py          # Ollama HTTP API integration
-│   ├── embeddings.py         # Sentence-transformer embedding model
-│   ├── store.py              # ChromaDB client and query helpers
-│   ├── vector_client.py      # Lazy ChromaDB collection accessor
-│   ├── config.py             # Settings and .env loading
-│   ├── build_vector_store.py # Embed chunks and load into ChromaDB
-│   ├── requirements.txt      # Python dependencies
+│   ├── main.py               # FastAPI app: /chat, /chat/stream, /status, /warmup, /documents/reindex, /health
+│   ├── rag.py                # Retrieval, conversation memory, system prompt, answers
+│   ├── local_llm.py          # Ollama chat client (streaming), warm-up, model status
+│   ├── indexer.py            # Re-index inside the running backend (the app's Re-index button)
+│   ├── embeddings.py         # Sentence-transformer model (loaded at startup)
+│   ├── store.py              # ChromaDB client and collection accessor
+│   ├── config.py             # Settings from environment variables / .env
+│   ├── build_vector_store.py # Full rebuild: embed chunks and load them into ChromaDB
+│   ├── reindex.py            # Ingestion + full rebuild from the command line (backend stopped)
+│   ├── requirements.txt      # Pinned Python dependencies
+│   ├── requirements-dev.txt  # + pytest
 │   ├── ingestion/
 │   │   ├── run_ingestion.py  # Scan data/, parse, chunk → index_raw.json
 │   │   ├── parsers.py        # PDF and text file parsers
-│   │   └── chunker.py        # RAG-ready token chunker with overlap
-│   ├── test_*.py             # Development and integration test scripts
-│   └── debug_vector_store.py # Inspect ChromaDB and test retrieval
+│   │   └── chunker.py        # Token chunker with overlap
+│   ├── tests/                # pytest suite (no Chroma, model or Ollama needed)
+│   └── scripts/              # Manual debugging scripts (see below)
 ├── frontend/
 │   ├── src/
-│   │   ├── App.jsx           # Main chat interface
-│   │   ├── App.css           # Styling (themes, messages, sources)
-│   │   └── main.jsx          # React entry point
-│   ├── package.json
-│   └── README.md             # Frontend-specific notes
-├── data/
+│   │   ├── App.jsx           # App state: chats, modes, memory, status, streaming
+│   │   ├── components/       # Sidebar, messages, composer, memory dialog
+│   │   ├── api.js            # Backend calls (streaming answers)
+│   │   ├── Markdown.jsx      # Safe Markdown rendering of answers
+│   │   ├── chat.js, memory.js
+│   │   ├── index.css         # Colours, fonts, light/dark theme
+│   │   └── App.css           # Layout and components
+│   ├── .env.example          # VITE_API_URL, VITE_API_TIMEOUT_MS
+│   └── package.json
+├── data/                     # Your documents (gitignored except the empty folders)
 │   ├── pdfs/                 # Place PDF documents here
 │   ├── notes/                # Place .txt / .md notes here
-│   └── index_raw.json        # Generated by ingestion (gitignored)
+│   └── index_raw.json        # Generated by ingestion
 └── chroma_store/             # Persistent ChromaDB data (gitignored)
 ```
 
@@ -117,19 +126,17 @@ personal-ai-assistant/
 
 ## Prerequisites
 
-Before you begin, install:
+1. **Python 3.10+** (tested with 3.13) — for the backend and ingestion pipeline
+2. **Node.js 18+** — for the frontend dev server
+3. **[Ollama](https://ollama.com/)** — for local LLM inference
 
-1. **Python 3.10+** — for the backend and ingestion pipeline  
-2. **Node.js 18+** — for the frontend dev server  
-3. **[Ollama](https://ollama.com/)** — for local LLM inference  
-
-Pull the default model used by the backend:
+Pull the model the backend will use (default `gemma:2b`):
 
 ```powershell
 ollama pull gemma:2b
 ```
 
-> The backend uses `gemma:2b` by default for CPU-friendly inference. You can change the model in `backend/local_llm.py` (`OLLAMA_MODEL`).
+To use another model you have pulled (e.g. `qwen2.5:3b` or `llama3.2:3b`, which follow instructions better), set `OLLAMA_MODEL` in `.env` (see [Configuration](#configuration)).
 
 ---
 
@@ -148,10 +155,12 @@ cd personal-ai-assistant
 cd backend
 python -m venv venv
 .\venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
 ```
 
-The first run will download the embedding model (`all-mpnet-base-v2`, ~438 MB).
+`requirements-dev.txt` installs the app's dependencies plus pytest; use `requirements.txt` for the app alone. The first run downloads the embedding model (`all-mpnet-base-v2`, ~438 MB).
+
+> Use `python -m pip` and `python -m uvicorn` rather than `pip.exe` / `uvicorn.exe`: the `.exe` launchers hard-code the path the venv was created at and break if the project folder moves.
 
 ### 3. Frontend setup
 
@@ -160,55 +169,23 @@ cd ..\frontend
 npm install
 ```
 
-### 4. Environment variables (optional)
+### 4. Configuration (optional)
 
-Create a `.env` file in the **project root** if you want to set an OpenAI API key (not required for local Ollama usage):
-
-```env
-openai_api_key=sk-...
-```
-
-Without this key, the app runs entirely on Ollama and local embeddings.
-
----
-
-## Adding Your Documents
-
-1. Place files in the correct folders:
-   - **PDFs** → `data/pdfs/`
-   - **Notes** (`.txt`, `.md`) → `data/notes/`
-
-2. Run ingestion (parses files and writes chunks to `data/index_raw.json`):
+Every setting has a default. To change one, copy `.env.example` to `.env` in the **project root** and edit it. Real environment variables take precedence over `.env`.
 
 ```powershell
-cd backend
-.\venv\Scripts\Activate.ps1
-python -m ingestion.run_ingestion
+Copy-Item .env.example .env
 ```
-
-3. Build the vector store (embeds chunks and stores them in ChromaDB):
-
-```powershell
-python build_vector_store.py
-```
-
-4. Verify the index (optional):
-
-```powershell
-python debug_vector_store.py
-```
-
-Re-run steps 2–3 whenever you add or update documents.
 
 ---
 
 ## Running the Application
 
-You need **three services** running: Ollama, the backend API, and the frontend.
+You need **three things** running: Ollama, the backend API and the frontend.
 
 ### Terminal 1 — Ollama
 
-Ensure Ollama is running (it usually starts as a background service after install):
+Ollama usually runs in the background after you install it (look for its icon in the system tray). If it doesn't:
 
 ```powershell
 ollama serve
@@ -219,10 +196,12 @@ ollama serve
 ```powershell
 cd backend
 .\venv\Scripts\Activate.ps1
-uvicorn main:app --reload --host 0.0.0.0 --port 8000
+python -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-API docs: [http://localhost:8000/docs](http://localhost:8000/docs)
+On start it loads the embedding model and the document index, and asks Ollama to load the LLM in the background; the log says `Model gemma:2b is loaded and ready` when it's done. API docs: [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
+
+> **Privacy:** keep `--host 127.0.0.1`. With `--host 0.0.0.0` anyone on the same network (e.g. college or hostel Wi-Fi) can query your documents through `/chat`; CORS does not stop tools like curl.
 
 ### Terminal 3 — Frontend
 
@@ -231,7 +210,32 @@ cd frontend
 npm run dev
 ```
 
-Open the URL Vite prints (usually [http://localhost:5173](http://localhost:5173)).
+Open the URL Vite prints (usually [http://localhost:5173](http://localhost:5173)). The status in the top right shows **Loading gemma:2b…** until the model is in memory, then **gemma:2b ready**.
+
+---
+
+## Adding Your Documents
+
+1. Put files in the right folders:
+   - **PDFs** → `data/pdfs/`
+   - **Notes** (`.txt`, `.md`) → `data/notes/`
+2. In the app, click **Re-index documents** (sidebar, under *Your documents*). It parses everything in `data/`, rebuilds the index inside the running backend and tells you how many passages it indexed. It is a full rebuild, so removed files disappear from the index.
+
+From the command line instead (**stop the backend first**; it refuses to run while the backend is up, because two programs writing to the same index at once can leave it empty):
+
+```powershell
+cd backend
+.\venv\Scripts\Activate.ps1
+python reindex.py
+```
+
+Inspect the index (optional): chunk count, longest chunk vs. the embedding model's 384-token limit, and the distances retrieval returns for some queries:
+
+```powershell
+python -m scripts.debug_vector_store "your question"
+```
+
+If you change `EMBEDDING_MODEL`, re-index; the backend logs an error until you do.
 
 ---
 
@@ -239,52 +243,63 @@ Open the URL Vite prints (usually [http://localhost:5173](http://localhost:5173)
 
 ### `GET /health`
 
-Health check.
-
-**Response:**
-
 ```json
 { "status": "ok" }
 ```
 
-### `POST /chat`
+### `POST /chat/stream` (used by the app)
 
-Send a chat message.
-
-**Request body:**
+Request body (same for `/chat`):
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `query` | string | required | User question |
-| `top_k` | int | `8` | Number of chunks to retrieve |
-| `mode` | string | `"rag"` | `"rag"` or `"llm"` |
+| `query` | string | required | The message (whitespace trimmed, 1–8000 characters) |
+| `mode` | string | `"rag"` | `"rag"` (My documents) or `"llm"` (General) |
+| `top_k` | int | `8` | Chunks to retrieve (1–20; the app sends 4) |
+| `history` | list | `[]` | Earlier messages, oldest first: `{"role": "user" \| "assistant", "content": "...", "used_documents": bool}` (max 200) |
+| `profile` | object | `null` | `{"name": "...", "about": "..."}` from the Memory panel |
 
-**Example:**
+The response is newline-delimited JSON, one event per line:
+
+```json
+{"type": "meta", "mode": "rag", "used_documents": true, "sources": [{"source_path": "notes/test_note.txt", "source_type": "note", "chunk_index": 0, "ingested_at": "..."}]}
+{"type": "token", "text": "Your notes "}
+{"type": "token", "text": "say that ..."}
+{"type": "done"}
+```
+
+If the model fails after the answer has started, the last line is `{"type": "error", "detail": "..."}`. Invalid requests get HTTP 422.
+
+### `POST /chat`
+
+Same request; the whole answer at once: `{"answer", "context", "sources", "used_documents"}`. Ollama problems (not running, model not pulled, timeout) return HTTP 500 with a `detail` message saying how to fix them.
+
+### `GET /status`
+
+What the app's status pill and sidebar show:
 
 ```json
 {
-  "query": "What are my notes about system design?",
-  "top_k": 8,
-  "mode": "rag"
+  "llm": {"model": "gemma:2b", "state": "ready", "detail": null},
+  "documents": {"files": [{"path": "notes/test_note.txt", "type": "note", "chunks": 1}], "chunks": 1,
+                "indexing": false, "last_indexed_at": null, "error": null},
+  "assistant_name": ""
 }
 ```
 
-**Response:**
+`llm.state` is `ready`, `loading`, `not_loaded`, `offline` (Ollama not reachable) or `error` (e.g. model not pulled; see `detail`).
 
-```json
-{
-  "answer": "...",
-  "context": "...",
-  "sources": [
-    {
-      "source_path": "C:\\...\\data\\notes\\test_note.txt",
-      "source_type": "note",
-      "chunk_index": 0,
-      "ingested_at": "2025-12-27T07:25:10.392247+00:00"
-    }
-  ]
-}
-```
+### `POST /warmup`
+
+Loads the model into memory in the background (the app calls this when it opens). `{"started": true}`
+
+### `POST /documents/reindex`
+
+Re-reads `data/` and rebuilds the index in the background (HTTP 202). Poll `/status` for `documents.indexing`.
+
+### `GET /debug/retrieve?q=...&top_k=5`
+
+Raw retrieval results (chunk text, distances, keyword hits). Only available when `ENABLE_DEBUG_ENDPOINTS=true`.
 
 ---
 
@@ -292,80 +307,64 @@ Send a chat message.
 
 | Module | Role |
 |--------|------|
-| `main.py` | FastAPI application, CORS, `/chat` and `/health` routes |
-| `rag.py` | Hybrid search, reranking, prompt construction, answer post-processing |
-| `local_llm.py` | Calls Ollama HTTP API (`/api/generate`); CLI fallback if API unavailable |
-| `embeddings.py` | Loads `all-mpnet-base-v2` and encodes text for vector search |
-| `store.py` | ChromaDB persistent client, `add_documents`, `query_documents` |
-| `config.py` | Loads `.env`, exposes `settings` (Chroma path, optional API keys) |
-| `build_vector_store.py` | Reads `index_raw.json`, embeds chunks, writes to ChromaDB |
-| `ingestion/run_ingestion.py` | Orchestrates file discovery, parsing, chunking, JSON export |
+| `main.py` | FastAPI app, request validation, CORS, startup warm-up (embedding model, index, LLM) |
+| `rag.py` | Hybrid search, relevance gate, follow-up handling, system prompt, conversation window, answers (whole or streamed) |
+| `local_llm.py` | Ollama `/api/chat` client with streaming, `keep_alive`, warm-up and load status; clear errors for the usual failures |
+| `indexer.py` | Runs ingestion and the rebuild in a background thread of the backend |
+| `embeddings.py` | Loads `EMBEDDING_MODEL` and encodes text |
+| `store.py` | ChromaDB persistent client, `get_collection()` (never creates it), `query_documents()` |
+| `config.py` | Settings from environment variables / `.env` |
+| `build_vector_store.py` | Embeds all chunks first, then replaces the collection |
+| `reindex.py` | Ingestion + rebuild from the command line |
+| `ingestion/run_ingestion.py` | File discovery, parsing, chunking, JSON export (`source_path` relative to `data/`) |
 | `ingestion/parsers.py` | PDF and text extraction; assigns `source_type` by folder |
 | `ingestion/chunker.py` | Token-based, sentence-aware chunker with overlap |
 
 ---
 
-## Frontend
+## Tests and Debug Scripts
 
-The chat UI (`frontend/src/App.jsx`) provides:
-
-- **RAG mode** — “use my docs” — queries your indexed knowledge base  
-- **LLM mode** — general answers without retrieval  
-- **Source chips** — document path and chunk index per response  
-- **Light / dark theme** toggle  
-- **Clear chat** and loading indicators  
-- **Error handling** when the backend is unreachable  
-
-The frontend expects the API at `http://localhost:8000` (configured in `App.jsx` as `API_BASE_URL`).
-
-**Production build:**
+Run the test suite (uses fakes for ChromaDB, the embedding model and Ollama, so nothing else needs to be running):
 
 ```powershell
-cd frontend
-npm run build
+cd backend
+python -m pytest
 ```
 
-Output is written to `frontend/dist/`.
+Manual scripts, run from `backend/` with the venv activated:
 
----
-
-## Development & Test Scripts
-
-The `backend/` folder includes scripts for debugging and validation:
-
-| Script | Purpose |
-|--------|---------|
-| `debug_vector_store.py` | Inspect ChromaDB contents and test queries |
-| `test_embeddings.py` | Verify embedding generation |
-| `test_fixed_rag.py` | Test RAG answer pipeline |
-| `test_hybrid_search.py` | Test hybrid retrieval |
-| `test_retrieval.py` | Test document retrieval |
-| `test_chat.py` | Test chat endpoint |
-| `test_generation.py` | Test Ollama generation |
-| `test_ollama_python.py` | Test Ollama connectivity |
-| `test_rag_wiring.py` | End-to-end RAG wiring checks |
-| `check_model.py` | Print loaded embedding model info |
-
-Run from the `backend/` directory with the virtual environment activated:
-
-```powershell
-python test_fixed_rag.py
-```
+| Command | Purpose |
+|---------|---------|
+| `python -m scripts.check_ollama` | Checks Ollama is reachable, how long loading the model takes, and that it answers |
+| `python -m scripts.debug_vector_store ["query" ...]` | Collection contents, embedding model info, longest chunk, distances and keyword hits per query |
+| `python -m scripts.try_rag ["question" ...]` | Runs the full RAG pipeline and prints answer, sources and `used_documents` |
 
 ---
 
 ## Configuration
 
-| Setting | Location | Default |
-|---------|----------|---------|
-| Ollama API URL | `backend/local_llm.py` | `http://localhost:11434/api/generate` |
-| Ollama model | `backend/local_llm.py` | `gemma:2b` |
-| Embedding model | `backend/embeddings.py` | `all-mpnet-base-v2` |
-| ChromaDB path | `backend/config.py` | `<project_root>/chroma_store` |
-| Collection name | `backend/store.py` | `personal_knowledge` |
-| Chunk size / overlap | `backend/ingestion/run_ingestion.py` | 300 / 60 tokens |
-| Frontend API URL | `frontend/src/App.jsx` | `http://localhost:8000` |
-| CORS origins | `backend/main.py` | `localhost:5173`, `5174`, `3000` |
+Set these as environment variables or in `<project root>/.env` (template: `.env.example`).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OLLAMA_URL` | `http://localhost:11434` | Ollama server (`OLLAMA_API_URL` from older `.env` files still works) |
+| `OLLAMA_MODEL` | `gemma:2b` | Model used for answers (must be pulled) |
+| `OLLAMA_TIMEOUT` | `120` | Seconds to wait for the model to start or continue an answer |
+| `OLLAMA_KEEP_ALIVE` | `30m` | How long the model stays in memory after the last request (`-1` = always) |
+| `OLLAMA_NUM_CTX` | `8192` | Context window in tokens (instructions + history + excerpts + answer) |
+| `OLLAMA_NUM_PREDICT` | `700` | Longest answer, in tokens |
+| `OLLAMA_NUM_GPU` | unset | Set to `0` to force CPU-only inference |
+| `WARMUP_ON_START` | `true` | Load the model when the backend starts |
+| `ASSISTANT_NAME` | unset | A name for the assistant |
+| `CHAT_HISTORY_CHARS` | `8000` | Characters of earlier conversation sent with each message |
+| `EMBEDDING_MODEL` | `all-mpnet-base-v2` | Sentence-transformers model; changing it requires re-indexing |
+| `RAG_MAX_DISTANCE` | `0.70` | Max cosine distance for a chunk to count as relevant (without a keyword hit) |
+| `RAG_CONTEXT_CHARS` | `4000` | Character budget for the excerpts sent to the model |
+| `CORS_ORIGINS` | `http://localhost:5173,...` | Comma-separated browser origins allowed to call the API |
+| `ENABLE_DEBUG_ENDPOINTS` | `false` | Enables `GET /debug/retrieve` |
+| `OPENAI_API_KEY` | unset | Optional; not used by the local pipeline |
+
+Fixed in code: ChromaDB path `<project root>/chroma_store`, collection `personal_knowledge`, chunk size / overlap 300 / 60 tokens (`backend/ingestion/run_ingestion.py`).
 
 ---
 
@@ -373,12 +372,18 @@ python test_fixed_rag.py
 
 | Problem | Likely cause | Fix |
 |---------|--------------|-----|
-| Empty or irrelevant answers | ChromaDB not built | Run `python build_vector_store.py` after ingestion |
-| “Failed to get response” in UI | Backend not running | Start `uvicorn main:app --reload --port 8000` |
-| Slow first query | Embedding model download | Wait for `all-mpnet-base-v2` to finish downloading |
-| Ollama errors | Model not pulled or service stopped | `ollama pull gemma:2b` and ensure `ollama serve` is running |
+| First answer is slow | The model was being loaded into memory | Wait for **ready** in the status pill. The backend loads it at startup and keeps it for `OLLAMA_KEEP_ALIVE` (30 min); raise that (e.g. `2h` or `-1`) if you take long breaks |
+| Every answer is slow | Model too large for the computer, or very long chats | Use a smaller model; lower `CHAT_HISTORY_CHARS`; start a new chat |
+| Answers say "general knowledge" in My documents mode | Index empty, or nothing relevant enough | Click **Re-index documents**; check distances with `python -m scripts.debug_vector_store "question"` and adjust `RAG_MAX_DISTANCE` |
+| "Backend offline" in the app | Backend not running | `python -m uvicorn main:app --reload --host 127.0.0.1 --port 8000` |
+| "Ollama offline" / "Ollama isn't running at ..." | Ollama not running | Open the Ollama app or run `ollama serve`, then click the status pill |
+| "Model ... isn't pulled" | Model not downloaded | `ollama pull <model>` or set `OLLAMA_MODEL` to a pulled model |
+| "Ollama didn't answer within ..." | Model too slow on this machine | Use a smaller model or raise `OLLAMA_TIMEOUT` (keep it below the frontend's 150 s) |
+| `reindex.py` says the backend is running | Protection against two programs writing the index | Use **Re-index documents** in the app, or stop the backend first |
+| Backend logs "was built with embedding model ..." | `EMBEDDING_MODEL` changed since the last build | Re-index |
+| `uvicorn.exe` / `pip.exe` fail with a path error | venv created in another folder | Recreate the venv; use `python -m uvicorn` / `python -m pip` |
 | No documents found | Wrong `data/` paths or unsupported files | Use `data/pdfs/` and `data/notes/` with `.pdf`, `.txt`, `.md` |
-| CORS errors | Frontend on unexpected port | Add your port to `allow_origins` in `backend/main.py` |
+| CORS errors | Frontend on an unexpected port | Add the origin to `CORS_ORIGINS` |
 
 ---
 
@@ -386,20 +391,17 @@ python test_fixed_rag.py
 
 These are excluded from version control (see `.gitignore`):
 
-- `backend/venv/`, `frontend/node_modules/`, `frontend/dist/`
-- `.env` and secrets
-- `data/` (your documents and `index_raw.json`)
+- `venv/`, `.venv/`, `__pycache__/`, `node_modules/`, `frontend/dist/`
+- `.env` and other `.env.*` files (the `.env.example` templates are committed)
+- `data/*` (your documents and `index_raw.json`; the empty `data/pdfs/` and `data/notes/` folders are kept)
 - `chroma_store/` (vector database files)
 
 ---
 
 ## Roadmap Ideas
 
-- [ ] One-command ingest + index script  
-- [ ] Configurable Ollama model via `.env`  
-- [ ] Upload documents from the UI  
-- [ ] Streaming responses  
-- [ ] Docker Compose for backend + Ollama + frontend  
+- [ ] Upload documents from the UI
+- [ ] Docker Compose for backend + Ollama + frontend
 
 ---
 
