@@ -69,16 +69,27 @@ def fake_store(monkeypatch):
 
 @pytest.fixture
 def fake_llm(monkeypatch):
-    """Make the LLM return `answer`; returns the list of recorded calls."""
+    """Make the model reply `answer` (streamed as `pieces` if given); returns the recorded calls.
 
-    def install(answer):
+    Each call is {"messages", "options", "prompt"}; "prompt" is the last (current) user message.
+    """
+
+    def install(answer, pieces=None):
         calls = []
 
-        def fake(prompt, options=None):
-            calls.append({"prompt": prompt, "options": options})
+        def record(messages, options):
+            calls.append({"messages": messages, "options": options, "prompt": messages[-1]["content"]})
+
+        def fake_chat(messages, options=None):
+            record(messages, options)
             return answer
 
-        monkeypatch.setattr(rag, "answer_with_ollama", fake)
+        def fake_stream(messages, options=None):
+            record(messages, options)
+            yield from (pieces if pieces is not None else [answer] if answer else [])
+
+        monkeypatch.setattr(rag, "chat", fake_chat)
+        monkeypatch.setattr(rag, "chat_stream", fake_stream)
         return calls
 
     return install

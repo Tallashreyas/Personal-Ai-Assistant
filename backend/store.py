@@ -1,4 +1,5 @@
 import logging
+import threading
 from functools import lru_cache
 from typing import Any, Dict
 
@@ -8,6 +9,9 @@ from embeddings import embed_texts
 logger = logging.getLogger(__name__)
 
 COLLECTION_NAME = "personal_knowledge"
+
+# Held while the collection is searched or replaced, so a search never sees a half-built index.
+index_lock = threading.RLock()
 
 
 @lru_cache(maxsize=1)
@@ -22,26 +26,35 @@ def get_client():
 
 
 def get_collection():
-    # Looked up per call (cheap) so a rebuild by build_vector_store.py is picked up without a restart.
-    collection = get_client().get_or_create_collection(
-        name=COLLECTION_NAME,
-        metadata={"hnsw:space": "cosine", "embedding_model": settings.embedding_model},
-    )
-    # Chroma ignores `metadata` for an existing collection, so this is what the build wrote.
+    """The document collection, or None if nothing has been indexed yet.
+
+    Only a rebuild creates the collection. Looking it up never does: if a search created an
+    empty one while `python reindex.py` was rebuilding in another process, the rebuild would
+    fail and leave the index empty.
+    """
+    client = get_client()
+    if COLLECTION_NAME not in {c.name for c in client.list_collections()}:
+        return None
+    collection = client.get_collection(COLLECTION_NAME)
     built_with = (collection.metadata or {}).get("embedding_model")
     if built_with != settings.embedding_model and collection.count() > 0:
         logger.error(
             "Collection '%s' was built with embedding model %r but EMBEDDING_MODEL is %r. "
-            "Re-run `python build_vector_store.py` (or `python reindex.py`) from backend/.",
+            "Re-index your documents (Re-index in the app, or `python reindex.py` with the backend stopped).",
             COLLECTION_NAME, built_with or "unknown", settings.embedding_model,
         )
     return collection
 
 
+def chunk_count() -> int:
+    collection = get_collection()
+    return collection.count() if collection is not None else 0
+
+
 def query_documents(query: str, top_k: int = 5) -> Dict[str, Any]:
     """Semantic search. n_results is clamped to the collection size."""
     collection = get_collection()
-    n_results = min(top_k, collection.count())
+    n_results = min(top_k, collection.count()) if collection is not None else 0
     if n_results <= 0:
         return {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
     return collection.query(query_embeddings=embed_texts([query]), n_results=n_results)

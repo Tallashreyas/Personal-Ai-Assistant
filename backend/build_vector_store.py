@@ -1,9 +1,15 @@
 """Full rebuild of the Chroma collection from data/index_raw.json.
 
-Deletes the collection and recreates it, so chunks from removed or shrunken
-files never linger. Run `python -m ingestion.run_ingestion` first, or use reindex.py.
+Deletes the collection and recreates it, so chunks from removed or shrunken files never
+linger. All chunks are embedded before the old collection is touched, so a failure while
+embedding (no internet for the model download, Ctrl+C, ...) leaves the old index in place.
+
+Run `python -m ingestion.run_ingestion` first, or use reindex.py. While the backend is
+running, use Re-index in the app instead: two processes must not write to one Chroma store.
 """
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -12,6 +18,24 @@ from embeddings import embed_texts
 import store
 
 BATCH_SIZE = 500
+
+
+def refuse_if_backend_running() -> None:
+    """Stop a command-line rebuild while the backend is running (pass --force to skip this check)."""
+    if "--force" in sys.argv:
+        return
+    url = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/") + "/health"
+    try:
+        import httpx
+
+        running = httpx.get(url, timeout=1.0).status_code == 200
+    except Exception:
+        running = False
+    if running:
+        sys.exit(
+            "The backend is running. Click Re-index in the app instead, or stop the backend and run this again.\n"
+            "(Two programs writing to the same index at once can leave it empty.)"
+        )
 
 
 def get_project_root() -> Path:
@@ -25,41 +49,43 @@ def load_index() -> List[Dict[str, Any]]:
     return json.loads(index_path.read_text(encoding="utf-8"))
 
 
-def main() -> None:
-    records = load_index()
-    print(f"Loaded {len(records)} records from index_raw.json")
+def build(records: List[Dict[str, Any]]) -> int:
+    """Replace the collection with `records`; returns the number of chunks stored."""
+    embeddings = embed_texts([r["text"] for r in records])  # slow part, before anything is deleted
 
-    client = store.get_client()
-    if store.COLLECTION_NAME in {c.name for c in client.list_collections()}:
-        client.delete_collection(store.COLLECTION_NAME)
-    collection = client.create_collection(
-        store.COLLECTION_NAME,
-        metadata={"hnsw:space": "cosine", "embedding_model": settings.embedding_model},
-    )
-
-    for start in range(0, len(records), BATCH_SIZE):
-        batch = records[start:start + BATCH_SIZE]
-        texts = [r["text"] for r in batch]
-        collection.add(
-            ids=[r["doc_id"] for r in batch],
-            documents=texts,
-            embeddings=embed_texts(texts),
-            metadatas=[
-                {
-                    "source_path": r["source_path"],
-                    "source_type": r["source_type"],
-                    "chunk_index": r["chunk_index"],
-                    "ingested_at": r["ingested_at"],
-                }
-                for r in batch
-            ],
+    with store.index_lock:
+        client = store.get_client()
+        if store.COLLECTION_NAME in {c.name for c in client.list_collections()}:
+            client.delete_collection(store.COLLECTION_NAME)
+        collection = client.create_collection(
+            store.COLLECTION_NAME,
+            metadata={"hnsw:space": "cosine", "embedding_model": settings.embedding_model},
         )
-        print(f"  embedded {start + len(batch)}/{len(records)}")
+        for start in range(0, len(records), BATCH_SIZE):
+            batch = records[start:start + BATCH_SIZE]
+            collection.add(
+                ids=[r["doc_id"] for r in batch],
+                documents=[r["text"] for r in batch],
+                embeddings=embeddings[start:start + BATCH_SIZE],
+                metadatas=[
+                    {
+                        "source_path": r["source_path"],
+                        "source_type": r["source_type"],
+                        "chunk_index": r["chunk_index"],
+                        "ingested_at": r["ingested_at"],
+                    }
+                    for r in batch
+                ],
+            )
+        return collection.count()
 
-    print(
-        f"Rebuilt '{store.COLLECTION_NAME}' with {collection.count()} chunks "
-        f"({settings.embedding_model}) at {settings.chroma_store}"
-    )
+
+def main() -> None:
+    refuse_if_backend_running()
+    records = load_index()
+    print(f"Loaded {len(records)} records from index_raw.json; embedding them with {settings.embedding_model} ...")
+    count = build(records)
+    print(f"Rebuilt '{store.COLLECTION_NAME}' with {count} chunks at {settings.chroma_store}")
 
 
 if __name__ == "__main__":

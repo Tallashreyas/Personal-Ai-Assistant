@@ -1,11 +1,21 @@
+"""Retrieval and prompts for the assistant's two modes.
+
+- "rag" (My documents): search the user's indexed notes and PDFs and answer from the excerpts.
+- "llm" (General): answer from the model's general knowledge.
+
+Both modes send the same system prompt and the recent conversation, so the assistant remembers
+what the user told it (their name, what a follow-up question refers to) in either mode.
+"""
 import logging
 import re
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import PureWindowsPath
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import store
 from config import settings
-from local_llm import answer_with_ollama
+from local_llm import chat, chat_stream
 
 logger = logging.getLogger(__name__)
 
@@ -59,32 +69,33 @@ def _search_rows(query: str, top_k: int) -> List[Dict[str, Any]]:
     Score: semantic rank r (0-based) adds (top_k - r) * 10; each query term adds 10 if it
     appears as a whole word, 3 if only inside a longer word. Keyword-only rows have distance None.
     """
-    collection = store.get_collection()
-    if collection.count() == 0:
-        return []
+    with store.index_lock:
+        collection = store.get_collection()
+        if collection is None or collection.count() == 0:
+            return []
 
-    semantic = store.query_documents(query, top_k)
-    ids, docs = _first(semantic, "ids"), _first(semantic, "documents")
-    metas, dists = _first(semantic, "metadatas"), _first(semantic, "distances")
-    terms = tokenize(query)
+        semantic = store.query_documents(query, top_k)
+        ids, docs = _first(semantic, "ids"), _first(semantic, "documents")
+        metas, dists = _first(semantic, "metadatas"), _first(semantic, "distances")
+        terms = tokenize(query)
 
-    rows: Dict[str, Dict[str, Any]] = {}
-    for rank, doc_id in enumerate(ids):
-        whole, partial = _keyword_match(terms, docs[rank])
-        rows[doc_id] = {
-            "id": doc_id, "document": docs[rank], "metadata": metas[rank],
-            "distance": dists[rank] if rank < len(dists) else None,
-            "keyword_hits": whole, "score": (top_k - rank) * 10 + 10 * whole + 3 * partial,
-        }
-    for doc_id, (text, meta) in _get_corpus(collection).items():
-        if doc_id in rows:
-            continue
-        whole, partial = _keyword_match(terms, text)
-        if whole or partial:
+        rows: Dict[str, Dict[str, Any]] = {}
+        for rank, doc_id in enumerate(ids):
+            whole, partial = _keyword_match(terms, docs[rank])
             rows[doc_id] = {
-                "id": doc_id, "document": text, "metadata": meta, "distance": None,
-                "keyword_hits": whole, "score": 10 * whole + 3 * partial,
+                "id": doc_id, "document": docs[rank], "metadata": metas[rank],
+                "distance": dists[rank] if rank < len(dists) else None,
+                "keyword_hits": whole, "score": (top_k - rank) * 10 + 10 * whole + 3 * partial,
             }
+        for doc_id, (text, meta) in _get_corpus(collection).items():
+            if doc_id in rows:
+                continue
+            whole, partial = _keyword_match(terms, text)
+            if whole or partial:
+                rows[doc_id] = {
+                    "id": doc_id, "document": text, "metadata": meta, "distance": None,
+                    "keyword_hits": whole, "score": 10 * whole + 3 * partial,
+                }
     return sorted(rows.values(), key=lambda r: r["score"], reverse=True)[:top_k]
 
 
@@ -100,34 +111,163 @@ def hybrid_search(query: str, top_k: int) -> Dict[str, Any]:
     }
 
 
-GENERAL_PROMPT = """Answer fully and helpfully in multiple paragraphs.
-Be clear, organized, and cover the key points the question implies.
-Question: {query}"""
+def indexed_files() -> List[Dict[str, Any]]:
+    """[{"path", "type", "chunks"}] for every file in the index, sorted by path."""
+    with store.index_lock:
+        collection = store.get_collection()
+        if collection is None or collection.count() == 0:
+            return []
+        corpus = _get_corpus(collection)
+    files: Dict[str, Dict[str, Any]] = {}
+    for _text, meta in corpus.values():
+        path = str(meta.get("source_path", "?"))
+        entry = files.setdefault(path, {"path": path, "type": meta.get("source_type"), "chunks": 0})
+        entry["chunks"] += 1
+    return sorted(files.values(), key=lambda f: f["path"].lower())
 
-RAG_PROMPT = """You answer questions about the user's own notes and documents.
 
-Rules:
-- Answer only from the excerpts below.
-- If the excerpts mention the topic only briefly, report exactly what they say about it.
-- If they contain nothing relevant, say plainly that your notes don't cover it.
-- Do not invent facts, names, numbers or formulas that are not in the excerpts.
-- Write a clear, well-organized answer in your own words.
+# --- Prompts ------------------------------------------------------------------------------
 
-Excerpts:
+GUIDELINES = """How to respond:
+- Be warm, clear and genuinely helpful. Match the length to the question: a sentence or two for simple questions, structured detail for complex ones.
+- Use Markdown when it helps: short paragraphs, bullet or numbered lists, **bold** for key terms, and code blocks for code.
+- Remember what the user tells you in this conversation (their name, plans, preferences) and use it naturally when it is relevant.
+- Don't make things up. If you aren't sure about something, say so.
+- Some messages include excerpts from the user's own documents together with instructions for that message. Follow them."""
+
+DOCS_MESSAGE = """Excerpts from my documents:
+
 {context}
 
-Question: {query}
+Use these excerpts to answer my message below.
+- For anything about the documents' subject matter, use only what the excerpts say. Don't add facts, names, numbers or formulas that aren't in them.
+- If the excerpts only briefly mention it, tell me exactly what they say. If they don't cover it, say that my documents don't cover it.
+- If my message is about me or our conversation rather than the documents, answer from our conversation instead.
 
-Answer:"""
+My message: {query}"""
+
+NO_MATCH_NOTE = (
+    "(Note from the assistant app: the user's documents were searched and nothing relevant was found. "
+    "If they are asking about their documents, say that their documents don't seem to cover this, then help "
+    "from general knowledge if you can and say that you are doing so.)"
+)
+EMPTY_INDEX_NOTE = (
+    "(Note from the assistant app: no documents are indexed yet. If they ask about their documents, tell them "
+    "to put PDFs in data/pdfs or notes in data/notes and click Re-index in the sidebar.)"
+)
 
 EMPTY_ANSWER = "The model returned an empty answer."
-RAG_OPTIONS = {"temperature": 0.2}  # LLM-only mode keeps local_llm's default (0.7)
+RAG_OPTIONS = {"temperature": 0.2}  # General mode keeps local_llm's default (0.7)
 
 
-def _general_answer(query: str) -> Dict[str, Any]:
-    answer = answer_with_ollama(GENERAL_PROMPT.format(query=query))
-    return {"answer": answer or EMPTY_ANSWER, "context": "", "sources": [], "used_documents": False}
+def system_prompt(profile: Optional[Dict[str, str]] = None, today: Optional[datetime] = None) -> str:
+    """The same in both modes, so Ollama can reuse its cache for the start of the prompt."""
+    today = today or datetime.now()
+    name = settings.assistant_name
+    identity = f"You are {name}, the user's personal AI assistant." if name else "You are the user's personal AI assistant."
+    lines = [
+        f"{identity} You run privately on their own computer, using the {settings.ollama_model} model through Ollama.",
+        f"Today is {today:%A}, {today.day} {today:%B %Y}.",
+    ]
+    profile = profile or {}
+    facts = []
+    if profile.get("name"):
+        facts.append(f"- Their name is {profile['name']}.")
+    if profile.get("about"):
+        facts.append(f"- {profile['about']}")
+    if facts:
+        lines += ["", "What you know about the user (they told you this; use it when it is relevant):", *facts]
+    lines += ["", GUIDELINES]
+    return "\n".join(lines)
 
+
+# --- Conversation memory ------------------------------------------------------------------
+
+HISTORY_MESSAGE_CHARS = 6000  # longer earlier messages are cut to this
+HISTORY_STEP = 6  # messages: the history window moves 3 exchanges at a time (see window())
+
+
+def normalize_history(history: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Earlier turns, cleaned up: user/assistant only, non-empty, alternating, starting with a user
+    message and ending with an assistant reply (a question that never got an answer is dropped)."""
+    turns: List[Dict[str, Any]] = []
+    for item in history or []:
+        role, content = item.get("role"), str(item.get("content") or "").strip()
+        if role not in ("user", "assistant") or not content:
+            continue
+        content = content[:HISTORY_MESSAGE_CHARS]
+        if turns and turns[-1]["role"] == role:
+            turns[-1]["content"] += "\n\n" + content
+            turns[-1]["used_documents"] = bool(item.get("used_documents"))
+        else:
+            turns.append({"role": role, "content": content, "used_documents": bool(item.get("used_documents"))})
+    while turns and turns[0]["role"] != "user":
+        turns.pop(0)
+    if turns and turns[-1]["role"] == "user":
+        turns.pop()
+    return turns
+
+
+def window(turns: List[Dict[str, Any]], budget: int) -> List[Dict[str, Any]]:
+    """The latest turns that fit in `budget` characters; the oldest are dropped first.
+
+    The window's start moves HISTORY_STEP messages at a time. Ollama reuses its cache for an
+    unchanged start of the prompt, so a window that slid by one exchange on every message would
+    make the model re-read the whole history every time.
+    """
+    sizes = [len(t["content"]) for t in turns]
+    total, start = sum(sizes), 0
+    while start < len(turns) and total > budget:
+        total -= sum(sizes[start:start + HISTORY_STEP])
+        start += HISTORY_STEP
+    return turns[start:]
+
+
+# --- What to search for -------------------------------------------------------------------
+
+SMALL_TALK = re.compile(
+    r"^\W*(hi+|hello+|hey+|hiya|yo|thanks?|thank you( (so|very) much)?|thx|ty|ok(ay)?|cool|great|nice|awesome"
+    r"|perfect|got it|bye|goodbye|see you|good (morning|afternoon|evening|night))\W*$",
+    re.IGNORECASE,
+)
+# Questions about the user, the assistant or the conversation: answered from memory, not the documents.
+ABOUT_US = re.compile(
+    r"\b(my name|who am i|about me|(do|did) you (remember|know) (me|my|who|what)"
+    r"|what did i (just )?(say|tell|ask|write)|your name|who are you|what are you)\b",
+    re.IGNORECASE,
+)
+FOLLOW_UP_TERMS = 3  # a question with this few keywords probably refers to the previous one
+
+
+def _document_thread(turns: List[Dict[str, Any]], limit: int = 2) -> List[str]:
+    """The last questions (up to `limit`) whose answers came from the documents, oldest first."""
+    questions: List[str] = []
+    i = len(turns) - 1
+    while i >= 1 and len(questions) < limit:
+        reply, question = turns[i], turns[i - 1]
+        if reply["role"] != "assistant" or question["role"] != "user" or not reply.get("used_documents"):
+            break
+        questions.insert(0, question["content"])
+        i -= 2
+    return questions
+
+
+def retrieval_query(query: str, turns: List[Dict[str, Any]]) -> Optional[str]:
+    """What to search the documents for, or None when the message isn't about them.
+
+    A short follow-up ("explain the second point") rarely names its topic, so right after an
+    answer from the documents it is searched together with the questions before it.
+    """
+    if SMALL_TALK.match(query) or ABOUT_US.search(query):
+        return None
+    if len(tokenize(query)) <= FOLLOW_UP_TERMS:
+        thread = _document_thread(turns)
+        if thread:
+            return "\n".join([*thread, query])
+    return query
+
+
+# --- Retrieval helpers --------------------------------------------------------------------
 
 PDF_HINT = re.compile(r"\b(pdf|slides)\b")
 NOTE_HINT = re.compile(r"\bnotes?\b")
@@ -193,7 +333,95 @@ def _build_context(rows: List[Dict[str, Any]], budget: int) -> Tuple[str, List[D
     return "\n\n".join(parts), used
 
 
-def answer_rag_question(query: str, top_k: int = 5, mode: str = "rag") -> Dict[str, Any]:
+# --- Answering ----------------------------------------------------------------------------
+
+@dataclass
+class Prepared:
+    """Everything needed to ask the model, plus what the UI shows next to the answer."""
+
+    mode: str
+    messages: List[Dict[str, str]]
+    options: Dict[str, Any] = field(default_factory=dict)
+    context: str = ""
+    rows: List[Dict[str, Any]] = field(default_factory=list)  # the chunks in `context`
+    used_documents: bool = False
+
+    @property
+    def sources(self) -> List[Dict[str, Any]]:
+        return [r["metadata"] for r in self.rows]
+
+
+def prepare(
+    query: str,
+    top_k: int = 5,
+    mode: str = "rag",
+    history: Optional[List[Dict[str, Any]]] = None,
+    profile: Optional[Dict[str, str]] = None,
+) -> Prepared:
+    """Build the messages for the model: system prompt, recent conversation, then this message
+    (in "rag" mode together with the relevant document excerpts and instructions)."""
+    turns = normalize_history(history)
+    head = [{"role": "system", "content": system_prompt(profile)}]
+    head += [{"role": t["role"], "content": t["content"]} for t in window(turns, settings.chat_history_chars)]
+
+    def ask(content: str) -> List[Dict[str, str]]:
+        return head + [{"role": "user", "content": content}]
+
+    if mode == "llm":
+        return Prepared("llm", ask(query))
+
+    search_for = retrieval_query(query, turns)
+    if search_for is None:  # small talk, or a question about the user or the conversation
+        return Prepared("rag", ask(query))
+
+    # 2x candidates for reranking, minus chunks that are neither close nor share a query word.
+    rows = [r for r in _search_rows(search_for, top_k * 2) if _is_relevant(r)]
+    if not rows:
+        note = NO_MATCH_NOTE if store.chunk_count() else EMPTY_INDEX_NOTE
+        logger.info("RAG: no relevant chunks; answering from general knowledge")
+        return Prepared("rag", ask(f"{query}\n\n{note}"))
+
+    rows = _rerank(_filter_by_source(rows, search_for), search_for)
+    context, used = _build_context(rows, settings.rag_context_chars)
+    logger.info("RAG: using %d of %d chunks; context length=%d", len(used), len(rows), len(context))
+    return Prepared(
+        "rag",
+        ask(DOCS_MESSAGE.format(context=context, query=query)),
+        options=RAG_OPTIONS,
+        context=context,
+        rows=used,
+        used_documents=True,
+    )
+
+
+def _empty_answer(prepared: Prepared) -> str:
+    if not prepared.rows:
+        return EMPTY_ANSWER
+    top = prepared.rows[0]
+    return (f"{EMPTY_ANSWER}\n\nMost relevant snippet ({_basename(top['metadata'].get('source_path', '?'))}):\n"
+            f"{top['document'][:500]}")
+
+
+def generate(prepared: Prepared) -> str:
+    return chat(prepared.messages, options=prepared.options) or _empty_answer(prepared)
+
+
+def generate_stream(prepared: Prepared) -> Iterator[str]:
+    produced = False
+    for piece in chat_stream(prepared.messages, options=prepared.options):
+        produced = produced or bool(piece.strip())
+        yield piece
+    if not produced:
+        yield _empty_answer(prepared)
+
+
+def answer_rag_question(
+    query: str,
+    top_k: int = 5,
+    mode: str = "rag",
+    history: Optional[List[Dict[str, Any]]] = None,
+    profile: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
     """
     mode:
     - "rag": answer from documents when relevant chunks exist, else from general knowledge.
@@ -201,24 +429,10 @@ def answer_rag_question(query: str, top_k: int = 5, mode: str = "rag") -> Dict[s
 
     Returns {answer, context, sources, used_documents}; sources are the chunks in `context`.
     """
-    if mode == "llm":
-        return _general_answer(query)
-
-    # 2x candidates for reranking, minus chunks that are neither close nor share a query word.
-    rows = [r for r in _search_rows(query, top_k * 2) if _is_relevant(r)]
-    if not rows:
-        logger.info("RAG: no relevant chunks (empty collection or nothing within RAG_MAX_DISTANCE); "
-                    "answering from general knowledge")
-        return _general_answer(query)
-
-    rows = _rerank(_filter_by_source(rows, query), query)
-    context, used = _build_context(rows, settings.rag_context_chars)
-
-    logger.info("RAG: calling model with %d of %d chunks; context length=%d", len(used), len(rows), len(context))
-    answer = answer_with_ollama(RAG_PROMPT.format(context=context, query=query), options=RAG_OPTIONS)
-    if not answer:
-        top = used[0]
-        answer = (f"{EMPTY_ANSWER}\n\nMost relevant snippet ({_basename(top['metadata'].get('source_path', '?'))}):\n"
-                  f"{top['document'][:500]}")
-
-    return {"answer": answer, "context": context, "sources": [r["metadata"] for r in used], "used_documents": True}
+    prepared = prepare(query, top_k, mode, history, profile)
+    return {
+        "answer": generate(prepared),
+        "context": prepared.context,
+        "sources": prepared.sources,
+        "used_documents": prepared.used_documents,
+    }

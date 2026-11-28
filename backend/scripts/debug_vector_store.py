@@ -26,10 +26,11 @@ def main(queries):
           f"(dim {model.get_sentence_embedding_dimension()}, max_seq_length {model.max_seq_length})")
 
     collection = store.get_collection()
-    count = collection.count()
-    print(f"Collection '{store.COLLECTION_NAME}': {count} chunks, metadata {collection.metadata}")
+    count = collection.count() if collection is not None else 0
+    print(f"Collection '{store.COLLECTION_NAME}': {count} chunks, "
+          f"metadata {collection.metadata if collection is not None else None}")
     if count == 0:
-        print("Collection is empty. Run: python reindex.py")
+        print("Nothing is indexed. Click Re-index in the app, or stop the backend and run: python reindex.py")
         return
 
     data = collection.get(include=["documents", "metadatas"])

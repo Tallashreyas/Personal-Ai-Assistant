@@ -38,7 +38,8 @@ def build_doc_id(source_path: str, index: int) -> str:
     return f"data/{source_path}_chunk_{index}"
 
 
-def run_ingestion() -> None:
+def run_ingestion() -> List[Dict[str, Any]]:
+    """Parse and chunk every file in data/, write data/index_raw.json and return its records."""
     project_root = get_project_root()
     data_dir = project_root / "data"
 
@@ -91,6 +92,7 @@ def run_ingestion() -> None:
         json.dump(all_chunks, f, ensure_ascii=False, indent=2)
 
     print("Ingestion complete.")
+    return all_chunks
 
 
 if __name__ == "__main__":
