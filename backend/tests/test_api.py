@@ -119,7 +119,8 @@ def test_stream_sends_meta_tokens_and_done(fake_store, fake_llm):
     assert response.headers["content-type"].startswith("application/x-ndjson")
     events = _events(response)
     assert events[0] == {"type": "meta", "mode": "rag", "used_documents": True,
-                         "sources": [{"source_path": "notes/a.txt", "source_type": "note", "chunk_index": 0}]}
+                         "sources": [{"source_path": "notes/a.txt", "source_type": "note", "chunk_index": 0,
+                                      "excerpt": "Caching stores results."}]}
     assert "".join(e["text"] for e in events if e["type"] == "token") == "Caching stores results."
     assert events[-1] == {"type": "done"}
 
@@ -164,34 +165,90 @@ def test_stream_with_empty_model_output_still_answers(fake_llm):
     assert events[1]["text"] == rag.EMPTY_ANSWER
 
 
-# --- /status, /warmup, /documents/reindex ---------------------------------------------------
+# --- /status, /warmup, /documents ---------------------------------------------------------
 
-def test_status_reports_model_and_documents(monkeypatch, fake_store):
-    fake_store({
-        "data/notes/a.txt_chunk_0": ("A", {"source_path": "notes/a.txt", "source_type": "note", "chunk_index": 0}),
-        "data/pdfs/b.pdf_chunk_0": ("B", {"source_path": "pdfs/b.pdf", "source_type": "pdf", "chunk_index": 0}),
-        "data/pdfs/b.pdf_chunk_1": ("C", {"source_path": "pdfs/b.pdf", "source_type": "pdf", "chunk_index": 1}),
-    })
+def test_status_lists_the_library_with_indexed_passages(monkeypatch, library_root):
+    (library_root.data / "notes" / "a.md").write_text("Alpha notes. More alpha.", encoding="utf-8")
+    (library_root.data / "notes" / "new.md").write_text("Not indexed yet.", encoding="utf-8")
+    indexer.sync()
+    (library_root.data / "notes" / "later.md").write_text("Added after the sync.", encoding="utf-8")
+    monkeypatch.setattr(rag, "_corpus", {"key": None, "by_id": {}})
     monkeypatch.setattr(local_llm, "llm_status", lambda: {"model": "gemma:2b", "state": "ready", "detail": None})
 
     body = client.get("/status").json()
 
     assert body["llm"]["state"] == "ready"
-    assert body["documents"]["chunks"] == 3
-    assert body["documents"]["files"] == [
-        {"path": "notes/a.txt", "type": "note", "chunks": 1},
-        {"path": "pdfs/b.pdf", "type": "pdf", "chunks": 2},
-    ]
-    assert body["documents"]["indexing"] is False
+    files = {f["path"]: f for f in body["documents"]["files"]}
+    assert files["notes/a.md"]["chunks"] == 1 and files["notes/a.md"]["type"] == "md"
+    assert files["notes/later.md"]["chunks"] == 0  # on disk, waiting to be indexed
+    assert body["documents"]["chunks"] == 2
+    assert body["documents"]["indexing"] is False and body["documents"]["progress"] is None
 
 
 def test_warmup_and_reindex_start_background_work(monkeypatch):
     monkeypatch.setattr(local_llm, "start_warm_up", lambda: True)
-    monkeypatch.setattr(indexer, "start_reindex", lambda: False)
+    monkeypatch.setattr(indexer, "start_sync", lambda: False)
 
     assert client.post("/warmup").json() == {"started": True}
     response = client.post("/documents/reindex")
     assert response.status_code == 202 and response.json() == {"started": False}
+
+
+@pytest.fixture
+def sync_calls(monkeypatch):
+    calls = []
+    monkeypatch.setattr(indexer, "start_sync", lambda: calls.append(1) or True)
+    return calls
+
+
+def test_upload_saves_the_file_and_indexes_it(library_root, sync_calls):
+    response = client.post("/documents", params={"name": "Week 3 notes.md"}, content=b"# Graphs\nBFS uses a queue.",
+                           headers={"Content-Type": "application/octet-stream"})
+
+    assert response.status_code == 201 and response.json() == {"path": "notes/Week 3 notes.md", "existing": False}
+    assert (library_root.data / "notes" / "Week 3 notes.md").read_bytes() == b"# Graphs\nBFS uses a queue."
+    assert sync_calls == [1]
+
+
+def test_adding_the_same_file_again_changes_nothing(library_root, sync_calls):
+    def upload(body):
+        return client.post("/documents", params={"name": "notes.md"}, content=body)
+
+    assert upload(b"Version one.").status_code == 201
+    again = upload(b"Version one.")
+    assert again.status_code == 200 and again.json() == {"path": "notes/notes.md", "existing": True}
+
+    changed = upload(b"Version two.")  # same name, different content: kept next to it
+    assert changed.status_code == 201 and changed.json()["path"] == "notes/notes (2).md"
+    assert upload(b"Version two.").json() == {"path": "notes/notes (2).md", "existing": True}
+    assert sorted(p.name for p in (library_root.data / "notes").iterdir()) == ["notes (2).md", "notes.md"]
+    assert sync_calls == [1, 1]
+
+
+@pytest.mark.parametrize(
+    "name, body, status",
+    [("game.exe", b"MZ", 415), ("empty.md", b"", 400), ("big.txt", b"x" * 64, 413)],
+)
+def test_upload_rejects_bad_files(library_root, sync_calls, monkeypatch, name, body, status):
+    import library
+
+    monkeypatch.setattr(library, "MAX_UPLOAD_BYTES", 32)
+
+    response = client.post("/documents", params={"name": name}, content=body)
+
+    assert response.status_code == status and response.json()["detail"]
+    assert sync_calls == [] and not list((library_root.data / "notes").iterdir())
+
+
+def test_remove_moves_the_file_out_and_updates_the_index(library_root, sync_calls):
+    (library_root.data / "pdfs" / "old.pdf").write_bytes(b"%PDF")
+
+    response = client.delete("/documents", params={"path": "pdfs/old.pdf"})
+
+    assert response.status_code == 200 and response.json()["removed"] == "pdfs/old.pdf"
+    assert (library_root.data / "removed" / "old.pdf").exists() and sync_calls == [1]
+    assert client.delete("/documents", params={"path": "pdfs/old.pdf"}).status_code == 404
+    assert client.delete("/documents", params={"path": "../.env"}).status_code == 404
 
 
 def test_stopping_an_answer_closes_the_model_stream(monkeypatch):

@@ -11,6 +11,30 @@ export const getStatus = () => http.get('/status').then((response) => response.d
 export const warmUp = () => http.post('/warmup').then((response) => response.data)
 export const reindexDocuments = () => http.post('/documents/reindex').then((response) => response.data)
 
+const readableError = (error) => {
+  if (!error.response) return new Error(OFFLINE_MESSAGE)
+  return new Error(detailOf(error.response.data) || `The backend answered with HTTP ${error.response.status}.`)
+}
+
+/** Add a file to the library; the backend indexes it. onProgress(fraction) follows the upload. */
+export const uploadDocument = (file, onProgress) =>
+  http
+    .post('/documents', file, {
+      params: { name: file.name },
+      headers: { 'Content-Type': 'application/octet-stream' },
+      timeout: 0,
+      onUploadProgress: (event) => event.total && onProgress?.(event.loaded / event.total),
+    })
+    .then((response) => response.data)
+    .catch((error) => Promise.reject(readableError(error)))
+
+/** Take a file out of the library (the backend moves it to data/removed). */
+export const removeDocument = (path) =>
+  http
+    .delete('/documents', { params: { path } })
+    .then((response) => response.data)
+    .catch((error) => Promise.reject(readableError(error)))
+
 const OFFLINE_MESSAGE =
   `Can't reach the assistant's backend at ${API_BASE_URL}. Start it from the backend folder with: ` +
   'python -m uvicorn main:app --host 127.0.0.1 --port 8000'

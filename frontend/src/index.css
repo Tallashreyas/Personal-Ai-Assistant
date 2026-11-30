@@ -1,72 +1,174 @@
-/* Design tokens and base styles. Fonts are ones already on the computer (no web-font download):
-   Bahnschrift, the DIN face that ships with Windows, for headings and labels; Segoe UI for text. */
+/* Design tokens and base styles.
+   Two inks: blue and cyan when the assistant answers from your documents, amber and orange for
+   general knowledge. The whole interface takes on the colour of the current mode.
+   Fonts are the ones already on the computer (no download): Segoe UI Variable on Windows 11,
+   Inter or the system face elsewhere, Cascadia Code for code. */
+
+/* Registered so the mode colours can fade from one ink to the other. */
+@property --accent-a {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: #3355ff;
+}
+@property --accent-b {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: #2f6df6;
+}
+@property --accent-ink {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: #2b4bea;
+}
+@property --accent-wash {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: #eceffe;
+}
+@property --orb-a {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: #3355ff;
+}
+@property --orb-b {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: #19b5e6;
+}
+@property --orb-c {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: #a9b8ff;
+}
 
 :root {
-  --font-display: 'Bahnschrift', 'DIN Alternate', 'DIN Next', 'Barlow Semi Condensed', 'Segoe UI Variable Display',
-    'Segoe UI', system-ui, sans-serif;
-  --font-body: 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif;
-  --font-mono: 'Cascadia Code', 'Cascadia Mono', Consolas, ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  --font-display: 'Segoe UI Variable Display', 'Segoe UI', 'Inter Display', Inter, -apple-system, BlinkMacSystemFont,
+    system-ui, sans-serif;
+  --font-body: 'Segoe UI Variable Text', 'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --font-mono: 'Cascadia Code', 'Cascadia Mono', Consolas, 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo,
+    monospace;
 
-  /* Light: cool paper, blue-black ink. Pen blue marks answers from your documents,
-     graphite marks general-knowledge answers. */
-  --paper: #f3f5f9;
-  --rail: #e9edf4;
-  --sheet: #ffffff;
-  --bubble: #e3e8f1;
-  --code-bg: #f6f8fb;
-  --ink: #172033;
-  --ink-2: #46516a;
-  --ink-3: #6e798e;
-  --rule: #d9dfe9;
-  --rule-strong: #c3cbd8;
-  --hover: rgba(23, 32, 51, 0.06);
-  --pen: #2346c8;
-  --pen-wash: #e6ebfb;
-  --on-pen: #ffffff;
-  --pencil: #5f687c;
-  --pencil-wash: #eaedf2;
-  --on-pencil: #ffffff;
-  --ok: #1d7a4e;
-  --wait: #a86200;
-  --problem: #b4261a;
-  --focus-ring: rgba(35, 70, 200, 0.18);
-  --shadow: 0 1px 0 rgba(23, 32, 51, 0.04), 0 10px 28px -18px rgba(23, 32, 51, 0.35);
+  /* Light: cool white, blue-black ink. */
+  --bg: #f6f7fb;
+  --rail: #eff1f7;
+  --surface: #ffffff;
+  --field: #f0f2f8;
+  --bubble: #e8ebf5;
+  --code-bg: #f7f8fc;
+  --ink: #0f1426;
+  --ink-2: #474f6b;
+  --ink-3: #646c8a;
+  --line: #e2e5ef;
+  --line-strong: #cbd0df;
+  --hover: rgba(15, 20, 38, 0.05);
+  --hover-strong: rgba(15, 20, 38, 0.09);
+
+  /* Documents: blue ink. Fills carry white text. */
+  --docs-a: #3355ff;
+  --docs-b: #2f6df6;
+  --docs-ink: #2b4bea;
+  --docs-wash: #eceffe;
+  --docs-on: #ffffff;
+  --docs-orb-a: #3355ff;
+  --docs-orb-b: #19b5e6;
+  --docs-orb-c: #a9b8ff;
+
+  /* General knowledge: amber ink. Fills carry dark text (white on amber is hard to read). */
+  --gen-a: #ff7a3d;
+  --gen-b: #f7a325;
+  --gen-ink: #b0450b;
+  --gen-wash: #fff1e6;
+  --gen-on: #2a1400;
+  --gen-orb-a: #ff6f3c;
+  --gen-orb-b: #f4a019;
+  --gen-orb-c: #ffd58a;
+
+  --ok: #138a5b;
+  --ok-wash: rgba(19, 138, 91, 0.16);
+  --wait: #965700;
+  --problem: #c9302c;
+  --problem-wash: #fdeeed;
+  --toast-bg: #0f1426;
+  --toast-ink: #eef0f8;
+  --toast-link: #a9b8ff;
+
+  /* Code */
+  --tok-kw: #7a3ad1;
+  --tok-str: #18794e;
+  --tok-com: #646c8a;
+  --tok-num: #b8480f;
+  --tok-fn: #2450d8;
+  --tok-deco: #a3366f;
+
+  --shadow-sm: 0 1px 2px rgba(15, 20, 38, 0.06);
+  --shadow-md: 0 1px 2px rgba(15, 20, 38, 0.05), 0 8px 20px -10px rgba(15, 20, 38, 0.22);
+  --shadow-lg: 0 1px 2px rgba(15, 20, 38, 0.04), 0 14px 36px -14px rgba(15, 20, 38, 0.24);
+  --shadow-xl: 0 24px 60px -20px rgba(15, 20, 38, 0.4);
 
   color-scheme: light;
   font-family: var(--font-body);
   font-size: 16px;
   line-height: 1.5;
   color: var(--ink);
-  background: var(--paper);
+  background: var(--bg);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
-/* Dark: a desk at night, not pure black. */
+/* Dark: deep navy, so the orb glows. */
 :root[data-theme='dark'] {
-  --paper: #11161f;
-  --rail: #0c1118;
-  --sheet: #19202c;
-  --bubble: #232c3b;
-  --code-bg: #0d1219;
-  --ink: #e6eaf1;
-  --ink-2: #abb4c4;
-  --ink-3: #8690a3;
-  --rule: #283142;
-  --rule-strong: #364156;
-  --hover: rgba(230, 234, 241, 0.06);
-  --pen: #8fa9ff;
-  --pen-wash: #1c2541;
-  --on-pen: #0e1424;
-  --pencil: #a0a9b8;
-  --pencil-wash: #1e2531;
-  --on-pencil: #0e1424;
-  --ok: #5ccb94;
-  --wait: #f0b25a;
-  --problem: #ff8b7e;
-  --focus-ring: rgba(143, 169, 255, 0.22);
-  --shadow: 0 1px 0 rgba(0, 0, 0, 0.2), 0 12px 30px -18px rgba(0, 0, 0, 0.7);
+  --bg: #0d1120;
+  --rail: #0a0e1b;
+  --surface: #151a2c;
+  --field: #1b2136;
+  --bubble: #1f2642;
+  --code-bg: #0b0f1d;
+  --ink: #e9ecf6;
+  --ink-2: #afb6cc;
+  --ink-3: #8a92ae;
+  --line: #232a42;
+  --line-strong: #343d5c;
+  --hover: rgba(233, 236, 246, 0.06);
+  --hover-strong: rgba(233, 236, 246, 0.1);
+
+  --docs-a: #4361ff;
+  --docs-b: #3768f5;
+  --docs-ink: #95a8ff;
+  --docs-wash: #1b2348;
+  --docs-orb-a: #3d5cff;
+  --docs-orb-b: #22c3f0;
+  --docs-orb-c: #9db0ff;
+
+  --gen-a: #ff8447;
+  --gen-b: #ffad2e;
+  --gen-ink: #ffb45e;
+  --gen-wash: #2d2118;
+  --gen-orb-a: #ff7a45;
+  --gen-orb-b: #ffb224;
+  --gen-orb-c: #ffdba3;
+
+  --ok: #4fd39a;
+  --ok-wash: rgba(79, 211, 154, 0.16);
+  --wait: #f2b35c;
+  --problem: #ff8a80;
+  --problem-wash: #2c1a20;
+  --toast-bg: #e9ecf6;
+  --toast-ink: #0f1426;
+  --toast-link: #2b4bea;
+
+  --tok-kw: #c6a8ff;
+  --tok-str: #7fdcab;
+  --tok-com: #7f88a6;
+  --tok-num: #ffb27a;
+  --tok-fn: #8fb2ff;
+  --tok-deco: #f59bc7;
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 24px -12px rgba(0, 0, 0, 0.7);
+  --shadow-lg: 0 1px 2px rgba(0, 0, 0, 0.25), 0 18px 40px -16px rgba(0, 0, 0, 0.75);
+  --shadow-xl: 0 28px 70px -20px rgba(0, 0, 0, 0.8);
 
   color-scheme: dark;
 }
@@ -84,7 +186,7 @@ body {
 }
 
 body {
-  background: var(--paper);
+  background: var(--bg);
   color: var(--ink);
 }
 
@@ -112,8 +214,12 @@ code {
 }
 
 :focus-visible {
-  outline: 2px solid var(--pen);
+  outline: 2px solid var(--accent-a);
   outline-offset: 2px;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--accent-a) 24%, transparent);
 }
 
 .visually-hidden {
@@ -133,5 +239,6 @@ code {
   *::after {
     animation: none !important;
     transition: none !important;
+    scroll-behavior: auto !important;
   }
 }

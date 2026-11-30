@@ -50,8 +50,8 @@ _corpus: Dict[str, Any] = {"key": None, "by_id": {}}
 
 
 def _get_corpus(collection) -> Dict[str, Tuple[str, Dict[str, Any]]]:
-    """All chunks by id, re-fetched only when the collection is rebuilt or its size changes."""
-    key = (collection.id, collection.count())
+    """All chunks by id, re-fetched only when the collection is rebuilt or its chunks change."""
+    key = (collection.id, collection.count(), store.revision())
     if _corpus["key"] != key:
         data = collection.get(include=["documents", "metadatas"])
         _corpus["by_id"] = dict(zip(data["ids"], zip(data["documents"], data["metadatas"])))
@@ -322,7 +322,8 @@ def _build_context(rows: List[Dict[str, Any]], budget: int) -> Tuple[str, List[D
     size = 0
     for row in rows:
         meta = row["metadata"]
-        label = f"[{len(parts) + 1}] {_basename(meta.get('source_path', '?'))} (chunk {meta.get('chunk_index')})"
+        where = f"page {meta['page']}" if meta.get("page") else f"part {int(meta.get('chunk_index', 0)) + 1}"
+        label = f"[{len(parts) + 1}] {_basename(meta.get('source_path', '?'))}, {where}"
         part = f"{label}\n{row['document']}"
         new_size = size + len(part) + (2 if parts else 0)  # 2 = "\n\n" separator
         if parts and new_size > budget:
@@ -348,7 +349,13 @@ class Prepared:
 
     @property
     def sources(self) -> List[Dict[str, Any]]:
-        return [r["metadata"] for r in self.rows]
+        """Metadata of each chunk sent to the model, with the start of its text so the app can show it."""
+        return [{**r["metadata"], "excerpt": _excerpt(r["document"])} for r in self.rows]
+
+
+def _excerpt(text: str, limit: int = 320) -> str:
+    text = re.sub(r"\s+", " ", text).strip()
+    return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + "…"
 
 
 def prepare(

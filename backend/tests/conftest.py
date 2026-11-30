@@ -1,5 +1,6 @@
 """Fakes for Chroma, the embedding model and Ollama so tests run without any of them."""
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
@@ -93,3 +94,85 @@ def fake_llm(monkeypatch):
         return calls
 
     return install
+
+
+class MemoryCollection:
+    """A Chroma-like collection kept in memory, with the `where` filters the indexer uses."""
+
+    def __init__(self, name, metadata):
+        self.id, self.name, self.metadata = uuid.uuid4(), name, metadata
+        self.rows = {}  # id -> (document, embedding, metadata)
+
+    def add(self, ids, documents, embeddings, metadatas):
+        assert len(ids) == len(documents) == len(embeddings) == len(metadatas)
+        assert not any(v is None for m in metadatas for v in m.values()), "Chroma rejects None metadata"
+        for i, d, e, m in zip(ids, documents, embeddings, metadatas):
+            assert i not in self.rows, f"duplicate id {i}"
+            self.rows[i] = (d, e, m)
+
+    def _matching(self, where):
+        return [i for i, (_, _, m) in self.rows.items() if all(m.get(k) == v for k, v in (where or {}).items())]
+
+    def get(self, include=None, where=None):
+        ids = self._matching(where)
+        return {"ids": ids, "documents": [self.rows[i][0] for i in ids], "metadatas": [self.rows[i][2] for i in ids]}
+
+    def delete(self, where):
+        for i in self._matching(where):
+            del self.rows[i]
+
+    def count(self):
+        return len(self.rows)
+
+    def query(self, query_embeddings, n_results, include=None):
+        ids = list(self.rows)[:n_results]
+        return {"ids": [ids], "documents": [[self.rows[i][0] for i in ids]],
+                "metadatas": [[self.rows[i][2] for i in ids]], "distances": [[0.3] * len(ids)]}
+
+
+class MemoryClient:
+    def __init__(self):
+        self.collections = {}
+
+    def list_collections(self):
+        return list(self.collections.values())
+
+    def get_collection(self, name):
+        return self.collections[name]
+
+    def create_collection(self, name, metadata):
+        assert name not in self.collections
+        self.collections[name] = MemoryCollection(name, metadata)
+        return self.collections[name]
+
+    def delete_collection(self, name):
+        del self.collections[name]
+
+
+@pytest.fixture
+def library_root(tmp_path, monkeypatch):
+    """An empty project folder (data/pdfs, data/notes) with an in-memory Chroma and a fake embedder.
+
+    Returns .data (the data/ folder), .client (the MemoryClient) and .embedded (every batch of
+    texts that was embedded, to check what was re-embedded).
+    """
+    from ingestion import run_ingestion
+    import build_vector_store
+    import indexer
+
+    (tmp_path / "data" / "pdfs").mkdir(parents=True)
+    (tmp_path / "data" / "notes").mkdir(parents=True)
+    monkeypatch.setattr(run_ingestion, "get_project_root", lambda: tmp_path)
+    client = MemoryClient()
+    monkeypatch.setattr(store, "get_client", lambda: client)
+    embedded = []
+
+    def fake_embed(texts):
+        embedded.append(list(texts))
+        return [[float(len(t))] for t in texts]
+
+    monkeypatch.setattr(indexer, "embed_texts", fake_embed)
+    monkeypatch.setattr(build_vector_store, "embed_texts", fake_embed)
+    monkeypatch.setattr(indexer, "_empty", {})
+    monkeypatch.setattr(indexer, "_failed", {})
+    return SimpleNamespace(data=tmp_path / "data", client=client, embedded=embedded)

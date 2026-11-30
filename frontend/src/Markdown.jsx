@@ -1,4 +1,6 @@
 import { useMemo, useState } from 'react'
+import { highlight } from './highlight.js'
+import { CheckIcon, CopyIcon } from './icons.jsx'
 
 // A small, safe Markdown renderer for the model's answers: it builds React elements (never raw
 // HTML) and copes with half-written text while an answer is still streaming in.
@@ -158,6 +160,7 @@ function lines(text, key) {
 
 function CodeBlock({ lang, text }) {
   const [copied, setCopied] = useState(false)
+  const tokens = useMemo(() => highlight(text, lang), [text, lang])
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(text)
@@ -170,10 +173,17 @@ function CodeBlock({ lang, text }) {
   return (
     <div className="md-code">
       <div className="md-code-bar">
-        <span>{lang || 'code'}</span>
-        <button type="button" onClick={copy}>{copied ? 'Copied' : 'Copy'}</button>
+        <span className="md-code-lang">{lang || 'code'}</span>
+        <button type="button" onClick={copy} aria-label={copied ? 'Copied' : 'Copy code'}>
+          {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+          {copied ? 'Copied' : 'Copy'}
+        </button>
       </div>
-      <pre><code>{text}</code></pre>
+      <pre>
+        <code>
+          {tokens.map((token, i) => (token.type ? <span key={i} className={`tok-${token.type}`}>{token.text}</span> : token.text))}
+        </code>
+      </pre>
     </div>
   )
 }

@@ -13,6 +13,20 @@ COLLECTION_NAME = "personal_knowledge"
 # Held while the collection is searched or replaced, so a search never sees a half-built index.
 index_lock = threading.RLock()
 
+# Goes up whenever chunks are added or deleted, so copies of the index (the keyword corpus in
+# rag.py) are refreshed even when a changed file happens to keep the same number of chunks.
+_revision = 0
+
+
+def mark_changed() -> None:
+    global _revision
+    with index_lock:
+        _revision += 1
+
+
+def revision() -> int:
+    return _revision
+
 
 @lru_cache(maxsize=1)
 def get_client():
@@ -40,7 +54,7 @@ def get_collection():
     if built_with != settings.embedding_model and collection.count() > 0:
         logger.error(
             "Collection '%s' was built with embedding model %r but EMBEDDING_MODEL is %r. "
-            "Re-index your documents (Re-index in the app, or `python reindex.py` with the backend stopped).",
+            "Re-index with the new model: restart the backend, or click 'Check the data folder for changes' in the app.",
             COLLECTION_NAME, built_with or "unknown", settings.embedding_model,
         )
     return collection

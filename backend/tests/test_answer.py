@@ -97,7 +97,7 @@ def test_context_is_whole_chunks_within_budget_and_sources_match(fake_store, fak
     assert included == [0, 1]  # whole chunks only, in rank order
     assert result["context"].count("x" * 1000) == 2  # not cut mid-chunk
     assert [s["chunk_index"] for s in result["sources"]] == included
-    assert "[1] lecture.pdf (chunk 0)" in result["context"]
+    assert "[1] lecture.pdf, part 1" in result["context"]
     assert result["context"] in calls[0]["prompt"]
     assert result["used_documents"] is True
 

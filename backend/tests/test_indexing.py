@@ -1,11 +1,9 @@
 import json
 import logging
-import time
 
 import pytest
 
 import build_vector_store
-import indexer
 import store
 from config import settings
 from ingestion import run_ingestion
@@ -136,36 +134,3 @@ def test_embedding_model_mismatch_is_logged(monkeypatch, caplog):
 
     assert "all-MiniLM-L6-v2" in caplog.text
     assert "Re-index" in caplog.text
-
-
-def _wait_until_idle():
-    for _ in range(100):
-        if not indexer.status()["running"]:
-            return
-        time.sleep(0.02)
-    raise AssertionError("re-index did not finish")
-
-
-def test_reindex_runs_ingestion_and_build_in_the_server_process(monkeypatch):
-    monkeypatch.setattr(indexer, "run_ingestion", lambda: RECORDS[:3])
-    built = []
-    monkeypatch.setattr(indexer.build_vector_store, "build", lambda records: built.append(records) or len(records))
-
-    assert indexer.start_reindex() is True
-    _wait_until_idle()
-
-    assert built == [RECORDS[:3]]
-    status = indexer.status()
-    assert status["chunks"] == 3 and status["error"] is None and status["finished_at"]
-
-
-def test_reindex_reports_failures(monkeypatch):
-    def broken():
-        raise ValueError("Unsupported file type")
-
-    monkeypatch.setattr(indexer, "run_ingestion", broken)
-
-    assert indexer.start_reindex() is True
-    _wait_until_idle()
-
-    assert indexer.status()["error"] == "Unsupported file type"

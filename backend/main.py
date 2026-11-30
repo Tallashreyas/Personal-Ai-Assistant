@@ -3,13 +3,14 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, AsyncIterator, Dict, List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, StringConstraints
 
 import indexer
+import library
 import local_llm
 import rag
 import store
@@ -32,14 +33,13 @@ async def lifespan(app: FastAPI):
     chunks = store.chunk_count()
     if chunks:
         hybrid_search("warm-up", 1)  # opens the vector index and caches the keyword corpus
-    else:
-        logger.warning("No documents are indexed yet. Put PDFs in data/pdfs or notes in data/notes, "
-                       "then click Re-index in the app.")
+    # Index files added to data/ while the backend was off (only new or changed files are embedded).
+    indexer.start_sync()
     logger.info("Ready: %d chunks indexed; model %s at %s", chunks, settings.ollama_model, settings.ollama_url)
     yield
 
 
-app = FastAPI(title="Personal AI Assistant", version="0.6.0", lifespan=lifespan)
+app = FastAPI(title="Personal AI Assistant", version="0.7.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -143,24 +143,14 @@ async def chat_stream(body: ChatRequest, request: Request):
 
 @app.get("/status")
 def status():
-    """For the UI: whether the model is loaded, and which documents are indexed."""
-    index = indexer.status()
+    """For the UI: whether the model is loaded, and the library with what is indexed."""
     try:
-        files, index_error = rag.indexed_files(), None
+        documents = indexer.documents_status()
     except Exception as e:
-        logger.exception("Could not read the document index")
-        files, index_error = [], str(e)
-    return {
-        "llm": local_llm.llm_status(),
-        "documents": {
-            "files": files,
-            "chunks": sum(f["chunks"] for f in files),
-            "indexing": index["running"],
-            "last_indexed_at": index["finished_at"],
-            "error": index["error"] or index_error,
-        },
-        "assistant_name": settings.assistant_name,
-    }
+        logger.exception("Could not read the document library")
+        documents = {"files": [], "chunks": 0, "indexing": False, "progress": None, "last_indexed_at": None,
+                     "error": str(e)}
+    return {"llm": local_llm.llm_status(), "documents": documents, "assistant_name": settings.assistant_name}
 
 
 @app.post("/warmup")
@@ -171,8 +161,55 @@ def warmup():
 
 @app.post("/documents/reindex", status_code=202)
 def reindex_documents():
-    """Re-read data/notes and data/pdfs and rebuild the index in the background."""
-    return {"started": indexer.start_reindex()}
+    """Bring the index up to date with data/notes and data/pdfs, in the background.
+
+    Only new and changed files are embedded; files that were removed are dropped from the index.
+    """
+    return {"started": indexer.start_sync()}
+
+
+_TOO_LARGE = f"That file is larger than {library.MAX_UPLOAD_BYTES // (1024 * 1024)} MB."
+
+
+@app.post("/documents", status_code=201)
+async def add_document(request: Request, response: Response, name: str = Query(..., min_length=1, max_length=255)):
+    """Add a file to the library and index it. The request body is the file itself (no form encoding).
+
+    Adding a file that is already in the library (same name, same bytes) changes nothing: 200 with
+    "existing": true instead of 201.
+    """
+    try:
+        library.safe_filename(name)
+    except ValueError as e:
+        raise HTTPException(status_code=415, detail=str(e)) from e
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > library.MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail=_TOO_LARGE)
+    data = bytearray()
+    async for chunk in request.stream():
+        data += chunk
+        if len(data) > library.MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail=_TOO_LARGE)
+    if not data:
+        raise HTTPException(status_code=400, detail="That file is empty.")
+    existing = await run_in_threadpool(library.find_copy, name, bytes(data))
+    if existing is not None:
+        response.status_code = 200
+        return {"path": existing, "existing": True}
+    path = await run_in_threadpool(library.save, name, bytes(data))
+    indexer.start_sync()
+    return {"path": path, "existing": False}
+
+
+@app.delete("/documents")
+def remove_document(path: str = Query(..., min_length=1, max_length=500)):
+    """Take a file out of the library: it is moved to data/removed/ and dropped from the index."""
+    try:
+        removed = library.remove(path)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=f"{path} isn't in your library.") from e
+    indexer.start_sync()
+    return {"removed": removed, "moved_to": "data/removed"}
 
 
 if settings.enable_debug_endpoints:

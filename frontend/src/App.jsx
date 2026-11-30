@@ -1,12 +1,23 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from 'react'
 import './App.css'
-import { getStatus, reindexDocuments, streamChat, warmUp } from './api.js'
-import { buildHistory, restoreChats, titleFrom, uid } from './chat.js'
+import { getStatus, reindexDocuments, removeDocument, streamChat, uploadDocument, warmUp } from './api.js'
+import {
+  UPLOADABLE,
+  UPLOAD_ACCEPT,
+  basename,
+  buildHistory,
+  chatToMarkdown,
+  extension,
+  fileSlug,
+  restoreChats,
+  titleFrom,
+  uid,
+} from './chat.js'
 import Composer from './components/Composer.jsx'
 import MemoryDialog from './components/MemoryDialog.jsx'
 import { AssistantMessage, UserMessage, Welcome } from './components/Messages.jsx'
 import Sidebar from './components/Sidebar.jsx'
-import { MenuIcon, MoonIcon, SunIcon } from './icons.jsx'
+import { ArrowDownIcon, DownloadIcon, MenuIcon, MoonIcon, PanelIcon, PlusIcon, SunIcon, UploadIcon } from './icons.jsx'
 import { detectName, load, save } from './memory.js'
 
 const KEYS = {
@@ -15,10 +26,50 @@ const KEYS = {
   mode: 'pai.mode',
   theme: 'pai.theme',
   profile: 'pai.profile',
+  sidebarHidden: 'pai.sidebarHidden',
 }
 const MAX_SAVED_CHATS = 40
 const TOP_K = 4 // chunks requested per question (the backend looks at twice as many before choosing)
 const NO_MESSAGES = []
+
+// Narrow screens show the sidebar as a drawer; wide ones keep it beside the chat (it can be hidden).
+const narrowQuery = window.matchMedia?.('(max-width: 860px)')
+const subscribeNarrow = (onChange) => {
+  narrowQuery?.addEventListener('change', onChange)
+  return () => narrowQuery?.removeEventListener('change', onChange)
+}
+const isNarrow = () => Boolean(narrowQuery?.matches)
+
+const listNames = (names) =>
+  names.length === 1 ? names[0] : names.length === 2 ? `${names[0]} and ${names[1]}` : `${names.length} files`
+
+/** What to say when indexing finishes: which added files are ready, or how big the library is. */
+function indexingResult(documents, pending, mode) {
+  if (documents.error) return `Indexing failed: ${documents.error}`
+  if (!pending) return null
+  const byPath = new Map(documents.files.map((file) => [file.path, file]))
+  const names = (test) => pending.paths.filter((path) => test(byPath.get(path))).map(basename)
+  const ready = names((file) => file?.chunks > 0)
+  const empty = names((file) => file?.no_text)
+  const broken = names((file) => file?.error)
+  const parts = []
+  if (ready.length) {
+    const verb = ready.length === 1 ? 'is' : 'are'
+    parts.push(
+      mode === 'llm'
+        ? `${listNames(ready)} ${verb} ready. Switch to My documents to ask about ${ready.length === 1 ? 'it' : 'them'}.`
+        : `${listNames(ready)} ${verb} ready to ask about.`,
+    )
+  }
+  if (empty.length) parts.push(`No text found in ${listNames(empty)}. Scanned PDFs need OCR first.`)
+  if (broken.length) parts.push(`Couldn't read ${listNames(broken)}.`)
+  if (!parts.length) {
+    const count = documents.files.filter((file) => file.chunks > 0).length
+    const chunks = documents.chunks
+    parts.push(`Library up to date: ${chunks} ${chunks === 1 ? 'passage' : 'passages'} from ${count} ${count === 1 ? 'file' : 'files'}.`)
+  }
+  return parts.join(' ')
+}
 
 function StatusPill({ status, backendDown, onRetry }) {
   let tone = 'waiting'
@@ -48,7 +99,7 @@ function StatusPill({ status, backendDown, onRetry }) {
   const content = (
     <>
       <span className="status-dot" aria-hidden="true" />
-      {text}
+      <span className="status-text">{text}</span>
     </>
   )
   return retry ? (
@@ -72,18 +123,29 @@ export default function App() {
   const [streamingId, setStreamingId] = useState(null)
   const [toast, setToast] = useState(null)
   const [memoryOpen, setMemoryOpen] = useState(false)
-  const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [sidebarOpen, setSidebarOpen] = useState(false) // the drawer on narrow screens
+  const [sidebarHidden, setSidebarHidden] = useState(() => load(KEYS.sidebarHidden, false) === true) // wide screens
   const [focusKey, setFocusKey] = useState(0)
+  const [uploads, setUploads] = useState([])
+  const [dragging, setDragging] = useState(false)
+  const [atBottom, setAtBottom] = useState(true)
+  const narrow = useSyncExternalStore(subscribeNarrow, isNarrow)
 
   const chatsRef = useRef(chats) // the latest chats, for event handlers
   const abortRef = useRef(null)
   const scrollerRef = useRef(null)
+  const fileInputRef = useRef(null)
   const stickToBottomRef = useRef(true)
-  const indexingRef = useRef(false)
+  const indexingRef = useRef(false) // the library was being indexed at the last status check
+  const announceRef = useRef(null) // {paths}: report on these files when the indexing running now finishes
+  const modeRef = useRef(mode)
   const pollRef = useRef(null)
 
   const activeChat = chats.find((chat) => chat.id === activeId) ?? null
   const messages = activeChat?.messages ?? NO_MESSAGES
+  const assistantName = status?.assistant_name || '' // ASSISTANT_NAME in the backend's .env
+  const appName = assistantName || 'Personal AI Assistant'
+  const showToast = (text, undo) => setToast({ id: uid(), text, undo })
 
   useEffect(() => {
     chatsRef.current = chats
@@ -95,17 +157,25 @@ export default function App() {
     save(KEYS.active, activeId)
   }, [activeId])
   useEffect(() => {
+    modeRef.current = mode
     save(KEYS.mode, mode)
   }, [mode])
   useEffect(() => {
     save(KEYS.profile, profile)
   }, [profile])
   useEffect(() => {
+    save(KEYS.sidebarHidden, sidebarHidden)
+  }, [sidebarHidden])
+  useEffect(() => {
     document.documentElement.dataset.theme = theme
     save(KEYS.theme, theme)
   }, [theme])
+  const activeTitle = activeChat?.title
+  useEffect(() => {
+    document.title = activeTitle ? `${activeTitle} – ${appName}` : appName
+  }, [activeTitle, appName])
 
-  // Model and document status. Opening the page also loads the model, so the first answer is quick.
+  // Model and library status. Opening the page also loads the model, so the first answer is quick.
   useEffect(() => {
     let cancelled = false
     let running = false
@@ -131,17 +201,13 @@ export default function App() {
         if (llm === 'loading' || llm === 'not_loaded' || next.documents?.indexing) delay = 1500
         else if (llm === 'offline' || llm === 'error') delay = 5000
 
-        if (indexingRef.current && !next.documents?.indexing) {
-          const { error, chunks, files } = next.documents
-          const count = files.length
-          setToast({
-            id: uid(),
-            text: error
-              ? `Re-indexing failed: ${error}`
-              : `Indexed ${chunks} passages from ${count} ${count === 1 ? 'file' : 'files'}.`,
-          })
+        const indexing = Boolean(next.documents?.indexing)
+        if (indexingRef.current && !indexing) {
+          const text = indexingResult(next.documents, announceRef.current, modeRef.current)
+          if (text) setToast({ id: uid(), text })
+          announceRef.current = null
         }
-        indexingRef.current = Boolean(next.documents?.indexing)
+        indexingRef.current = indexing
       } catch {
         if (cancelled) return
         setBackendDown(true)
@@ -167,7 +233,7 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return undefined
-    const timer = setTimeout(() => setToast(null), toast.undo ? 8000 : 5000)
+    const timer = setTimeout(() => setToast(null), toast.undo ? 8000 : 6000)
     return () => clearTimeout(timer)
   }, [toast])
 
@@ -208,11 +274,7 @@ export default function App() {
       const previousName = profile.name
       memory = { ...profile, name }
       setProfile(memory)
-      setToast({
-        id: uid(),
-        text: `Saved to memory: your name is ${name}.`,
-        undo: () => setProfile((p) => ({ ...p, name: previousName })),
-      })
+      showToast(`Saved to memory: your name is ${name}.`, () => setProfile((p) => ({ ...p, name: previousName })))
     }
 
     const question = { id: uid(), role: 'user', content: query, createdAt: Date.now() }
@@ -260,6 +322,7 @@ export default function App() {
 
   const stop = () => abortRef.current?.abort()
 
+  // Ask the question before this answer again: "Try again" after an error, or "Regenerate".
   const retry = (answerId) => {
     const chat = chatsRef.current.find((c) => c.id === activeId)
     const index = chat?.messages.findIndex((m) => m.id === answerId) ?? -1
@@ -282,16 +345,13 @@ export default function App() {
     if (removed.messages.some((m) => m.id === streamingId)) stop()
     setChats((previous) => previous.filter((c) => c.id !== id))
     if (id === activeId) setActiveId(null)
-    setToast({
-      id: uid(),
-      text: 'Chat deleted.',
-      undo: () =>
-        setChats((previous) => {
-          const next = previous.filter((c) => c.id !== id)
-          next.splice(Math.min(index, next.length), 0, removed)
-          return next
-        }),
-    })
+    showToast('Chat deleted.', () =>
+      setChats((previous) => {
+        const next = previous.filter((c) => c.id !== id)
+        next.splice(Math.min(index, next.length), 0, removed)
+        return next
+      }),
+    )
   }
 
   const deleteAllChats = () => {
@@ -300,23 +360,96 @@ export default function App() {
     setChats([])
     setActiveId(null)
     setMemoryOpen(false)
-    setToast({ id: uid(), text: 'All chats deleted.', undo: () => setChats(previous) })
+    showToast('All chats deleted.', () => setChats(previous))
   }
 
   const saveMemory = (next) => {
     setProfile(next)
     setMemoryOpen(false)
-    setToast({ id: uid(), text: 'Memory saved.' })
+    showToast('Memory saved.')
+  }
+
+  const exportChat = () => {
+    if (!activeChat) return
+    const blob = new Blob([chatToMarkdown(activeChat, assistantName || 'Assistant')], { type: 'text/markdown;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `${fileSlug(activeChat.title)}.md`
+    document.body.append(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  // ---- Library: add, remove, re-check -------------------------------------------------------
+
+  const addFiles = async (fileList) => {
+    const files = [...fileList]
+    const accepted = files.filter((file) => UPLOADABLE.test(file.name))
+    const skipped = files.filter((file) => !UPLOADABLE.test(file.name)).map((file) => file.name)
+    if (!accepted.length) {
+      showToast(`Can't add ${listNames(skipped)}. The library takes PDF, PowerPoint (.pptx), Word (.docx), text and Markdown files.`)
+      return
+    }
+    const queued = accepted.map((file) => ({ id: uid(), file }))
+    setUploads((current) => [
+      ...current,
+      ...queued.map(({ id, file }) => ({ id, name: file.name, type: extension(file.name), progress: 0 })),
+    ])
+
+    const added = []
+    const already = []
+    const failed = []
+    for (const item of queued) {
+      try {
+        const { path, existing } = await uploadDocument(item.file, (progress) =>
+          setUploads((current) => current.map((u) => (u.id === item.id ? { ...u, progress } : u))),
+        )
+        if (existing) already.push(basename(path))
+        else added.push(path)
+      } catch (error) {
+        failed.push(`${item.file.name} (${error.message})`)
+      } finally {
+        setUploads((current) => current.filter((u) => u.id !== item.id))
+      }
+    }
+
+    const parts = []
+    if (added.length) {
+      parts.push(`Added ${listNames(added.map(basename))} to your library. Reading ${added.length === 1 ? 'it' : 'them'} now…`)
+      indexingRef.current = true
+      announceRef.current = { paths: [...(announceRef.current?.paths ?? []), ...added] }
+    }
+    if (already.length) parts.push(`${listNames(already)} ${already.length === 1 ? 'is' : 'are'} already in your library.`)
+    if (failed.length) parts.push(`Couldn't add ${failed.join('; ')}.`)
+    if (skipped.length) parts.push(`Skipped ${listNames(skipped)}: not a supported file type.`)
+    showToast(parts.join(' '))
+    if (added.length) pollRef.current?.()
+  }
+
+  const openFilePicker = () => fileInputRef.current?.click()
+
+  const removeFile = async (path) => {
+    try {
+      await removeDocument(path)
+      indexingRef.current = true
+      showToast(`Removed ${basename(path)} from your library. The file is in data/removed if you need it back.`)
+      pollRef.current?.()
+    } catch (error) {
+      showToast(`Couldn't remove ${basename(path)}: ${error.message}`)
+    }
   }
 
   const reindex = async () => {
     try {
       await reindexDocuments()
       indexingRef.current = true
-      setStatus((s) => s && { ...s, documents: { ...s.documents, indexing: true, error: null } })
+      announceRef.current = { paths: announceRef.current?.paths ?? [] }
+      setStatus((s) => s && { ...s, documents: { ...s.documents, indexing: true, error: null, progress: null } })
       pollRef.current?.()
     } catch {
-      setToast({ id: uid(), text: "Couldn't start re-indexing: the backend isn't reachable." })
+      showToast("Couldn't check the library: the backend isn't reachable.")
     }
   }
 
@@ -326,18 +459,88 @@ export default function App() {
       .finally(() => pollRef.current?.())
   }
 
+  // Files dropped anywhere on the window go to the library.
+  const onDropFiles = useEffectEvent((files) => addFiles(files))
+  useEffect(() => {
+    let depth = 0
+    const hasFiles = (e) => Array.from(e.dataTransfer?.types ?? []).includes('Files')
+    const enter = (e) => {
+      if (!hasFiles(e)) return
+      e.preventDefault()
+      depth += 1
+      setDragging(true)
+    }
+    const over = (e) => {
+      if (!hasFiles(e)) return
+      e.preventDefault()
+      e.dataTransfer.dropEffect = 'copy'
+    }
+    const leave = (e) => {
+      if (!hasFiles(e)) return
+      depth = Math.max(0, depth - 1)
+      if (depth === 0) setDragging(false)
+    }
+    const drop = (e) => {
+      if (!hasFiles(e)) return
+      e.preventDefault()
+      depth = 0
+      setDragging(false)
+      if (e.dataTransfer.files.length) onDropFiles(e.dataTransfer.files)
+    }
+    window.addEventListener('dragenter', enter)
+    window.addEventListener('dragover', over)
+    window.addEventListener('dragleave', leave)
+    window.addEventListener('drop', drop)
+    return () => {
+      window.removeEventListener('dragenter', enter)
+      window.removeEventListener('dragover', over)
+      window.removeEventListener('dragleave', leave)
+      window.removeEventListener('drop', drop)
+    }
+  }, [])
+
+  // Esc closes the drawer, or stops an answer that is being written.
+  const onEscape = useEffectEvent(() => {
+    if (memoryOpen) return // the dialog closes itself
+    if (sidebarOpen) setSidebarOpen(false)
+    else stop()
+  })
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) onEscape()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  const jumpToEnd = () => {
+    const scroller = scrollerRef.current
+    stickToBottomRef.current = true
+    scroller?.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' })
+  }
+
+  const streaming = Boolean(streamingId)
+
   return (
-    <div className="app">
+    <div className={`app${sidebarHidden ? ' sidebar-hidden' : ''}`} data-mode={mode}>
       <Sidebar
         open={sidebarOpen}
+        inert={narrow ? !sidebarOpen : sidebarHidden}
+        appName={appName}
+        mode={mode}
+        streaming={streaming}
         chats={chats}
         activeId={activeId}
         documents={status?.documents}
-        memoryName={profile.name}
+        uploads={uploads}
+        profileName={profile.name}
         onClose={() => setSidebarOpen(false)}
+        onCollapse={() => setSidebarHidden(true)}
         onNewChat={() => showChat(null)}
         onSelectChat={showChat}
         onDeleteChat={deleteChat}
+        onAddFiles={openFilePicker}
+        onRemoveFile={removeFile}
         onReindex={reindex}
         onOpenMemory={() => setMemoryOpen(true)}
       />
@@ -349,17 +552,33 @@ export default function App() {
             type="button"
             className="icon-button menu-button"
             onClick={() => setSidebarOpen(true)}
-            aria-label="Show chats and documents"
+            aria-label="Show chats and library"
           >
             <MenuIcon />
           </button>
+          {sidebarHidden && (
+            <span className="topbar-rail">
+              <button type="button" className="icon-button" onClick={() => setSidebarHidden(false)} aria-label="Show sidebar" title="Show sidebar">
+                <PanelIcon />
+              </button>
+              <button type="button" className="icon-button" onClick={() => showChat(null)} aria-label="New chat" title="New chat">
+                <PlusIcon />
+              </button>
+            </span>
+          )}
           <h1 className="topbar-title">{activeChat?.title ?? 'New chat'}</h1>
           <StatusPill status={status} backendDown={backendDown} onRetry={retryWarmUp} />
+          {activeChat && (
+            <button type="button" className="icon-button" onClick={exportChat} aria-label="Download this chat" title="Download as Markdown">
+              <DownloadIcon />
+            </button>
+          )}
           <button
             type="button"
             className="icon-button"
             onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
             aria-label={theme === 'dark' ? 'Use light theme' : 'Use dark theme'}
+            title={theme === 'dark' ? 'Light theme' : 'Dark theme'}
           >
             {theme === 'dark' ? <SunIcon /> : <MoonIcon />}
           </button>
@@ -370,7 +589,9 @@ export default function App() {
           ref={scrollerRef}
           onScroll={(e) => {
             const el = e.currentTarget
-            stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+            const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+            stickToBottomRef.current = near
+            setAtBottom(near)
           }}
         >
           <div className="column">
@@ -380,40 +601,70 @@ export default function App() {
                 hour={hour}
                 name={profile.name}
                 documents={status?.documents}
+                uploading={uploads.length > 0}
                 onPick={(text) => send(text)}
+                onAddFiles={openFilePicker}
                 onReindex={reindex}
               />
             ) : (
-              messages.map((message, i) =>
-                message.role === 'user' ? (
-                  <UserMessage key={message.id} message={message} />
-                ) : (
+              messages.map((message, i) => {
+                if (message.role === 'user') return <UserMessage key={message.id} message={message} />
+                const latest = i === messages.length - 1
+                return (
                   <AssistantMessage
                     key={message.id}
                     message={message}
-                    onRetry={i === messages.length - 1 ? retry : undefined}
+                    onRetry={latest ? retry : undefined}
+                    onRegenerate={latest && !streaming ? retry : undefined}
                   />
-                ),
-              )
+                )
+              })
             )}
           </div>
         </main>
 
         <div className="composer-area">
+          {!atBottom && messages.length > 0 && (
+            <button type="button" className="jump-button" onClick={jumpToEnd} aria-label="Scroll to the latest message">
+              <ArrowDownIcon size={18} />
+            </button>
+          )}
           <Composer
             mode={mode}
             onModeChange={setMode}
             onSend={(text) => send(text)}
             onStop={stop}
-            streaming={Boolean(streamingId)}
+            onAttach={openFilePicker}
+            streaming={streaming}
             focusKey={`${activeId}:${focusKey}`}
           />
           <p className="footnote">
-            Runs on this computer{status?.llm?.model ? ` with ${status.llm.model}` : ''}. Chats and memory are saved in
-            this browser.
+            Runs on this computer{status?.llm?.model ? ` with ${status.llm.model}` : ''}. Chats and memory stay in this browser.
           </p>
         </div>
       </div>
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept={UPLOAD_ACCEPT}
+        hidden
+        onChange={(e) => {
+          if (e.target.files?.length) addFiles(e.target.files)
+          e.target.value = '' // the same file can be picked again later
+        }}
+      />
+
+      {dragging && (
+        <div className="drop-overlay" aria-hidden="true">
+          <div className="drop-card">
+            <UploadIcon size={30} />
+            <p className="drop-title">Drop to add to your library</p>
+            <p>PDF, PowerPoint, Word, text and Markdown files</p>
+          </div>
+        </div>
+      )}
 
       {toast && (
         <div className="toast" role="status" key={toast.id}>
