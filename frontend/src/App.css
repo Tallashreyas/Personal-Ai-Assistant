@@ -1782,6 +1782,68 @@ button.status:hover {
   color: var(--ink-3);
 }
 
+.length-field {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.length-field legend {
+  margin-bottom: 6px;
+  padding: 0;
+}
+
+.length-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.length-option {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 11px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--field);
+  cursor: pointer;
+}
+
+.length-option input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.length-option:has(input:focus-visible) {
+  outline: 2px solid var(--accent-a);
+  outline-offset: 2px;
+}
+
+.length-option.is-checked {
+  border-color: var(--accent-a);
+  background: var(--accent-wash);
+  box-shadow: 0 0 0 1px var(--accent-a) inset;
+}
+
+.length-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.length-option.is-checked .length-title {
+  color: var(--accent-ink);
+}
+
+.length-text {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--ink-3);
+}
+
 .dialog-actions {
   display: flex;
   align-items: center;

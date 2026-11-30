@@ -11,6 +11,7 @@ A private AI assistant that runs entirely on your computer, with two modes: **My
 | **Two modes** | **My documents** (retrieval-augmented: answers only from your indexed files) and **General** (the model's own knowledge). The app takes on the mode's colour (blue for documents, amber for general) and each answer is marked with where it came from |
 | **Conversation memory** | Every message is sent with the recent conversation, so follow-ups and things you said earlier ("my name is …") are remembered, in both modes |
 | **Long-term memory** | Your name and a few lines about you (Memory panel) are part of every chat; "my name is …" is saved there automatically, with Undo |
+| **Answer length** | Concise, Balanced or Detailed (Memory panel). Asking "explain in detail", "elaborate" or "step by step" in a message always gets a longer, structured answer with more of your documents behind it |
 | **Fast first answer** | The model is loaded into memory when the backend starts and when the app opens, and kept loaded (`OLLAMA_KEEP_ALIVE`), so you don't wait for it on the first question |
 | **Streaming answers** | Text appears as the model writes it; Stop (or Esc) ends an answer early; Regenerate asks again |
 | **Chat history** | Chats are saved in your browser, grouped by day in the sidebar and searchable; any chat can be downloaded as Markdown |
@@ -374,7 +375,8 @@ Set these as environment variables or in `<project root>/.env` (template: `.env.
 | `OLLAMA_TIMEOUT` | `120` | Seconds to wait for the model to start or continue an answer |
 | `OLLAMA_KEEP_ALIVE` | `30m` | How long the model stays in memory after the last request (`-1` = always) |
 | `OLLAMA_NUM_CTX` | `8192` | Context window in tokens (instructions + history + excerpts + answer) |
-| `OLLAMA_NUM_PREDICT` | `700` | Longest answer, in tokens |
+| `OLLAMA_NUM_PREDICT` | `1024` | Longest answer, in tokens |
+| `OLLAMA_NUM_PREDICT_DETAILED` | `2048` | Longest answer when you ask for detail or choose **Detailed** in Memory |
 | `OLLAMA_NUM_GPU` | unset | Set to `0` to force CPU-only inference |
 | `WARMUP_ON_START` | `true` | Load the model when the backend starts |
 | `ASSISTANT_NAME` | unset | A name for the assistant |
@@ -395,6 +397,7 @@ Fixed in code: ChromaDB path `<project root>/chroma_store`, collection `personal
 | Problem | Likely cause | Fix |
 |---------|--------------|-----|
 | First answer is slow | The model was being loaded into memory | Wait for **ready** in the status pill. The backend loads it at startup and keeps it for `OLLAMA_KEEP_ALIVE` (30 min); raise that (e.g. `2h` or `-1`) if you take long breaks |
+| Answers are too short | Small model (`gemma:2b`), or Concise chosen in Memory | Choose **Detailed** in Memory or ask "explain in detail"; a larger model such as `qwen2.5:7b` or `llama3.1:8b` writes much fuller answers |
 | Every answer is slow | Model too large for the computer, or very long chats | Use a smaller model; lower `CHAT_HISTORY_CHARS`; start a new chat |
 | Answers say "general knowledge" in My documents mode | Library empty, or nothing relevant enough | Check the library in the sidebar (each file shows its passages); check distances with `python -m scripts.debug_vector_store "question"` and adjust `RAG_MAX_DISTANCE` |
 | A file shows *No text found* | Scanned PDF (images only) | Make it searchable with OCR, then add it again |

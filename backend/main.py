@@ -63,6 +63,7 @@ class Profile(BaseModel):
 
     name: Annotated[str, StringConstraints(strip_whitespace=True, max_length=60)] = ""
     about: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ""
+    length: Literal["concise", "balanced", "detailed"] = "balanced"  # how long answers should usually be
 
 
 class ChatRequest(BaseModel):

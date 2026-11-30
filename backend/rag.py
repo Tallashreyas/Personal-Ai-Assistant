@@ -129,8 +129,10 @@ def indexed_files() -> List[Dict[str, Any]]:
 # --- Prompts ------------------------------------------------------------------------------
 
 GUIDELINES = """How to respond:
-- Be warm, clear and genuinely helpful. Match the length to the question: a sentence or two for simple questions, structured detail for complex ones.
-- Use Markdown when it helps: short paragraphs, bullet or numbered lists, **bold** for key terms, and code blocks for code.
+- Be warm, clear and genuinely helpful, like a good tutor.
+- Explain properly. For questions about a concept, a method or a problem, give a complete answer: what it is, how it works and why, with an example. Keep only greetings and simple factual questions short.
+- When the user asks you to explain more or in more detail, go deeper than your last answer: add steps, reasons, examples and common mistakes instead of repeating yourself.
+- Use Markdown to organise longer answers: short paragraphs, headings, bullet or numbered lists, **bold** for key terms, and code blocks for code.
 - Remember what the user tells you in this conversation (their name, plans, preferences) and use it naturally when it is relevant.
 - Don't make things up. If you aren't sure about something, say so.
 - Some messages include excerpts from the user's own documents together with instructions for that message. Follow them."""
@@ -140,7 +142,8 @@ DOCS_MESSAGE = """Excerpts from my documents:
 {context}
 
 Use these excerpts to answer my message below.
-- For anything about the documents' subject matter, use only what the excerpts say. Don't add facts, names, numbers or formulas that aren't in them.
+- Explain what the excerpts say fully and clearly: connect their points, explain the terms in plain words, and walk through any steps, examples or formulas they contain.
+- The facts (names, numbers, formulas, claims) must come from the excerpts; don't invent any. If you add background from general knowledge to make it easier to follow, mark it "(general knowledge)".
 - If the excerpts only briefly mention it, tell me exactly what they say. If they don't cover it, say that my documents don't cover it.
 - If my message is about me or our conversation rather than the documents, answer from our conversation instead.
 
@@ -155,6 +158,36 @@ EMPTY_INDEX_NOTE = (
     "(Note from the assistant app: no documents are indexed yet. If they ask about their documents, tell them "
     "to put PDFs in data/pdfs or notes in data/notes and click Re-index in the sidebar.)"
 )
+
+# --- How long the answer should be -----------------------------------------------------------
+
+DETAIL_REQUEST = re.compile(
+    r"\b(in (more |much more |great |full |greater )?detail|detailed|elaborate|in[- ]depth|step[- ]by[- ]step"
+    r"|thorough(ly)?|comprehensive|deep ?dive|go deeper|expand on|more (detail|depth|information|info)"
+    r"|explain (it |that |this |them )?(a bit |a little |much |some )?(more|further|again)|tell me more|long(er)? answer)\b",
+    re.IGNORECASE,
+)
+LENGTH_NOTES = {
+    "detailed": (
+        "(Answer in detail: explain step by step and say why, not just what; define the key terms; give at "
+        "least one example; organise it with headings or lists. Several paragraphs are fine.)"
+    ),
+    "concise": "(Keep this answer short: the key point in a few sentences.)",
+}
+
+
+def answer_length(query: str, profile: Optional[Dict[str, str]] = None) -> str:
+    """"detailed" when the message asks for detail, otherwise the user's choice in Memory."""
+    if DETAIL_REQUEST.search(query):
+        return "detailed"
+    chosen = (profile or {}).get("length")
+    return chosen if chosen in ("concise", "balanced", "detailed") else "balanced"
+
+
+def _with_length(content: str, length: str) -> str:
+    note = LENGTH_NOTES.get(length)
+    return f"{content}\n\n{note}" if note else content
+
 
 EMPTY_ANSWER = "The model returned an empty answer."
 RAG_OPTIONS = {"temperature": 0.2}  # General mode keeps local_llm's default (0.7)
@@ -370,31 +403,38 @@ def prepare(
     turns = normalize_history(history)
     head = [{"role": "system", "content": system_prompt(profile)}]
     head += [{"role": t["role"], "content": t["content"]} for t in window(turns, settings.chat_history_chars)]
+    length = answer_length(query, profile)
+    detailed = length == "detailed"
+    # The length note goes into this message only (not the history), so it never piles up.
+    general_options = {"num_predict": settings.ollama_num_predict_detailed} if detailed else {}
 
     def ask(content: str) -> List[Dict[str, str]]:
-        return head + [{"role": "user", "content": content}]
+        return head + [{"role": "user", "content": _with_length(content, length)}]
 
     if mode == "llm":
-        return Prepared("llm", ask(query))
+        return Prepared("llm", ask(query), options=general_options)
 
     search_for = retrieval_query(query, turns)
     if search_for is None:  # small talk, or a question about the user or the conversation
-        return Prepared("rag", ask(query))
+        return Prepared("rag", ask(query), options=general_options)
 
     # 2x candidates for reranking, minus chunks that are neither close nor share a query word.
-    rows = [r for r in _search_rows(search_for, top_k * 2) if _is_relevant(r)]
+    # A detailed answer gets more of the documents to work with.
+    wanted = max(top_k, 6) if detailed else top_k
+    rows = [r for r in _search_rows(search_for, wanted * 2) if _is_relevant(r)]
     if not rows:
         note = NO_MATCH_NOTE if store.chunk_count() else EMPTY_INDEX_NOTE
         logger.info("RAG: no relevant chunks; answering from general knowledge")
-        return Prepared("rag", ask(f"{query}\n\n{note}"))
+        return Prepared("rag", ask(f"{query}\n\n{note}"), options=general_options)
 
     rows = _rerank(_filter_by_source(rows, search_for), search_for)
-    context, used = _build_context(rows, settings.rag_context_chars)
-    logger.info("RAG: using %d of %d chunks; context length=%d", len(used), len(rows), len(context))
+    budget = settings.rag_context_chars * (2 if detailed else 1)
+    context, used = _build_context(rows, budget)
+    logger.info("RAG: using %d of %d chunks; context length=%d; %s answer", len(used), len(rows), len(context), length)
     return Prepared(
         "rag",
         ask(DOCS_MESSAGE.format(context=context, query=query)),
-        options=RAG_OPTIONS,
+        options={**RAG_OPTIONS, **general_options},
         context=context,
         rows=used,
         used_documents=True,

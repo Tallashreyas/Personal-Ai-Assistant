@@ -52,7 +52,9 @@ class Settings:
         self.ollama_keep_alive = _keep_alive(os.getenv("OLLAMA_KEEP_ALIVE", "30m"))
         # Context window in tokens: room for the instructions, chat history, document excerpts and the answer.
         self.ollama_num_ctx = int(os.getenv("OLLAMA_NUM_CTX", "8192"))
-        self.ollama_num_predict = int(os.getenv("OLLAMA_NUM_PREDICT", "700"))
+        # Longest answer, in tokens; "detailed" answers (asked for, or chosen in Memory) may use more.
+        self.ollama_num_predict = int(os.getenv("OLLAMA_NUM_PREDICT", "1024"))
+        self.ollama_num_predict_detailed = int(os.getenv("OLLAMA_NUM_PREDICT_DETAILED", "2048"))
         # Set OLLAMA_NUM_GPU=0 to force CPU-only inference; unset lets Ollama decide.
         num_gpu = os.getenv("OLLAMA_NUM_GPU")
         self.ollama_num_gpu = int(num_gpu) if num_gpu else None

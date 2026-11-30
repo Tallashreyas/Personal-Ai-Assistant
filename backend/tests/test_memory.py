@@ -182,3 +182,62 @@ def test_window_start_stays_put_for_a_few_turns():
 
     assert len(set(starts)) <= 3
     assert starts == sorted(starts, key=lambda s: int(s[1:].rstrip(".")))
+
+
+# --- Answer length --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("message", [
+    "Explain recursion in detail", "can you elaborate?", "explain it a bit more", "Give me a detailed answer",
+    "walk me through it step by step", "explain in more detail please", "tell me more", "an in-depth explanation",
+])
+def test_requests_for_detail_are_recognised(message):
+    assert rag.answer_length(message) == "detailed"
+
+
+@pytest.mark.parametrize("message", ["What is recursion?", "Summarize lecture 7", "hello", "Is this detail right?"])
+def test_ordinary_messages_keep_the_chosen_length(message):
+    assert rag.answer_length(message) == "balanced"
+    assert rag.answer_length(message, {"length": "concise"}) == "concise"
+    assert rag.answer_length(message, {"length": "detailed"}) == "detailed"
+
+
+def test_a_detailed_general_answer_gets_the_instruction_and_more_room(fake_llm, monkeypatch):
+    monkeypatch.setattr(settings, "ollama_num_predict_detailed", 2048)
+    calls = fake_llm("ans")
+
+    rag.answer_rag_question("Explain recursion in detail", mode="llm", history=NAME_CHAT)
+
+    prompt = calls[0]["prompt"]
+    assert prompt.startswith("Explain recursion in detail") and "Answer in detail" in prompt
+    assert calls[0]["options"] == {"num_predict": 2048}
+    assert calls[0]["messages"][1]["content"] == "My name is Shreyas"  # history itself is untouched
+
+
+def test_an_ordinary_question_has_no_length_note(fake_llm):
+    calls = fake_llm("ans")
+
+    rag.answer_rag_question("What is recursion?", mode="llm")
+
+    assert calls[0]["prompt"] == "What is recursion?" and calls[0]["options"] == {}
+
+
+def test_concise_preference_from_memory(fake_llm):
+    calls = fake_llm("ans")
+
+    rag.answer_rag_question("What is recursion?", mode="llm", profile={"name": "", "about": "", "length": "concise"})
+
+    assert "Keep this answer short" in calls[0]["prompt"]
+
+
+def test_a_detailed_document_answer_reads_more_of_the_documents(docs, fake_llm, monkeypatch):
+    monkeypatch.setattr(settings, "rag_context_chars", 120)
+    calls = fake_llm("ans")
+
+    short = rag.prepare("load balancers caching chain rule", top_k=2, mode="rag")
+    detailed = rag.prepare("load balancers caching chain rule, explain in detail", top_k=2, mode="rag")
+
+    assert len(short.rows) == 1 and len(detailed.rows) == 2  # twice the excerpt budget
+    assert detailed.options["temperature"] == rag.RAG_OPTIONS["temperature"]
+    assert detailed.options["num_predict"] == settings.ollama_num_predict_detailed
+    assert "Answer in detail" in detailed.messages[-1]["content"]
+    assert "Explain what the excerpts say fully" in detailed.messages[-1]["content"]

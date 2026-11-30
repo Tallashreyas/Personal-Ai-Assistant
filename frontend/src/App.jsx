@@ -31,6 +31,7 @@ const KEYS = {
 const MAX_SAVED_CHATS = 40
 const TOP_K = 4 // chunks requested per question (the backend looks at twice as many before choosing)
 const NO_MESSAGES = []
+const ANSWER_LENGTHS = ['concise', 'balanced', 'detailed']
 
 // Narrow screens show the sidebar as a drawer; wide ones keep it beside the chat (it can be hidden).
 const narrowQuery = window.matchMedia?.('(max-width: 860px)')
@@ -116,7 +117,10 @@ export default function App() {
   const [theme, setTheme] = useState(
     () => load(KEYS.theme, null) ?? (window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'),
   )
-  const [profile, setProfile] = useState(() => ({ name: '', about: '', ...load(KEYS.profile, {}) }))
+  const [profile, setProfile] = useState(() => {
+    const saved = { name: '', about: '', ...load(KEYS.profile, {}) }
+    return { ...saved, length: ANSWER_LENGTHS.includes(saved.length) ? saved.length : 'balanced' }
+  })
   const [hour] = useState(() => new Date().getHours())
   const [status, setStatus] = useState(null)
   const [backendDown, setBackendDown] = useState(false)
@@ -300,7 +304,7 @@ export default function App() {
     abortRef.current = controller
     const update = (patch) => updateMessage(chat.id, answer.id, patch)
     streamChat(
-      { query, mode, top_k: TOP_K, history, profile: memory.name || memory.about ? memory : null },
+      { query, mode, top_k: TOP_K, history, profile: memory.name || memory.about || memory.length !== 'balanced' ? memory : null },
       {
         signal: controller.signal,
         onMeta: (meta) => update({ mode: meta.mode, usedDocuments: meta.used_documents, sources: meta.sources ?? [] }),

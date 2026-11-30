@@ -63,6 +63,17 @@ def test_stream_yields_pieces_until_done(ollama):
     assert body(requests[0])["stream"] is True
 
 
+def test_an_answer_cut_off_by_the_length_limit_says_so(ollama):
+    lines = [{"message": {"content": "Part one"}, "done": False}, {"message": {"content": ""}, "done": True, "done_reason": "length"}]
+    ollama(lambda r: httpx.Response(200, content="\n".join(json.dumps(x) for x in lines).encode()))
+    assert list(local_llm.chat_stream(MESSAGES)) == ["Part one", local_llm.CUT_OFF_NOTE]
+
+    ollama(lambda r: httpx.Response(200, json={"message": {"content": "Whole"}, "done": True, "done_reason": "length"}))
+    assert local_llm.chat(MESSAGES) == "Whole" + local_llm.CUT_OFF_NOTE
+    ollama(lambda r: httpx.Response(200, json={"message": {"content": "Whole"}, "done": True, "done_reason": "stop"}))
+    assert local_llm.chat(MESSAGES) == "Whole"
+
+
 def test_stream_error_line_raises(ollama):
     ollama(lambda r: httpx.Response(200, content=b'{"message":{"content":"Hi"}}\n{"error":"out of memory"}\n'))
 

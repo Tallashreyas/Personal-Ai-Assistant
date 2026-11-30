@@ -1,11 +1,18 @@
 import { useEffect, useRef, useState } from 'react'
 import { CloseIcon, UserIcon } from '../icons.jsx'
 
+const LENGTHS = [
+  { id: 'concise', title: 'Concise', text: 'The key point' },
+  { id: 'balanced', title: 'Balanced', text: 'Fits the question' },
+  { id: 'detailed', title: 'Detailed', text: 'Steps and examples' },
+]
+
 // Rendered only while open; a fresh draft of the profile is made each time it opens.
 export default function MemoryDialog({ profile, chatCount, onSave, onClose, onDeleteAllChats }) {
   const dialogRef = useRef(null)
   const [name, setName] = useState(profile.name)
   const [about, setAbout] = useState(profile.about)
+  const [length, setLength] = useState(profile.length || 'balanced')
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -14,7 +21,7 @@ export default function MemoryDialog({ profile, chatCount, onSave, onClose, onDe
 
   const save = (event) => {
     event.preventDefault()
-    onSave({ name: name.trim(), about: about.trim() })
+    onSave({ name: name.trim(), about: about.trim(), length })
   }
 
   return (
@@ -54,6 +61,26 @@ export default function MemoryDialog({ profile, chatCount, onSave, onClose, onDe
           />
           <span className="field-help">{500 - about.length} characters left</span>
         </label>
+
+        <fieldset className="field length-field">
+          <legend>Answer length</legend>
+          <div className="length-options">
+            {LENGTHS.map((option) => (
+              <label key={option.id} className={`length-option${length === option.id ? ' is-checked' : ''}`}>
+                <input
+                  type="radio"
+                  name="answer-length"
+                  value={option.id}
+                  checked={length === option.id}
+                  onChange={() => setLength(option.id)}
+                />
+                <span className="length-title">{option.title}</span>
+                <span className="length-text">{option.text}</span>
+              </label>
+            ))}
+          </div>
+          <span className="field-help">Asking for detail in a message (“explain in detail”, “elaborate”) always gets a detailed answer.</span>
+        </fieldset>
 
         <div className="dialog-actions">
           <button type="button" className="danger-link" onClick={onDeleteAllChats} disabled={chatCount === 0}>

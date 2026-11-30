@@ -32,6 +32,10 @@ def _get_client() -> httpx.Client:
         return _client
 
 
+# Added when an answer stops because it reached num_predict, so it doesn't just end mid-sentence.
+CUT_OFF_NOTE = "\n\n*(This answer reached the length limit. Say \"continue\" for the rest.)*"
+
+
 def _options(overrides: Optional[dict] = None) -> Dict[str, Any]:
     options: Dict[str, Any] = {
         "num_ctx": settings.ollama_num_ctx,
@@ -93,7 +97,9 @@ def chat(messages: List[Message], options: Optional[dict] = None) -> str:
     if response.is_error:
         raise _http_error(response)
     _set_status("ready")
-    return str((response.json().get("message") or {}).get("content") or "").strip()
+    data = response.json()
+    text = str((data.get("message") or {}).get("content") or "").strip()
+    return text + CUT_OFF_NOTE if text and data.get("done_reason") == "length" else text
 
 
 def chat_stream(messages: List[Message], options: Optional[dict] = None) -> Iterator[str]:
@@ -114,6 +120,8 @@ def chat_stream(messages: List[Message], options: Optional[dict] = None) -> Iter
                 if piece:
                     yield piece
                 if data.get("done"):
+                    if data.get("done_reason") == "length":
+                        yield CUT_OFF_NOTE
                     return
     except httpx.ConnectError as e:
         raise _not_running() from e
